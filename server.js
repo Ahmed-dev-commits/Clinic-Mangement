@@ -72,6 +72,8 @@ function flushAppointmentCache() {
 
 // Helper to flush catalog-related cache keys
 function flushCatalogCache() {
+  apiCache.del('restricted_catalog_set');
+  apiCache.del('allowed_public_catalog_set');
   const keys = apiCache.keys();
   console.log(`[CACHE] Flushing catalog-related keys:`);
   keys.forEach(key => {
@@ -210,6 +212,184 @@ const authenticateToken = async (req, res, next) => {
 
 // Apply JWT Guard to all API routes
 app.use('/api', authenticateToken);
+
+// Backend-only check: can the currently logged-in user view restricted lab tests?
+const canViewRestrictedLab = async (req) => {
+  try {
+    if (!req.user || !req.user.id) return false;
+    // Software Owner (SuperAdmin) always has full visibility
+    if (String(req.user.role || '').trim().toLowerCase() === 'superadmin') {
+      return true;
+    }
+    const cacheKey = `user_restricted_lab_${req.user.id}`;
+    const cached = apiCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+
+    const [rows] = await pool.execute(
+      'SELECT CanViewRestrictedLab, Permissions, Role FROM Users WHERE ID = ?',
+      [req.user.id]
+    );
+    let allowed = false;
+    if (rows.length > 0) {
+      if (String(rows[0].Role || '').trim().toLowerCase() === 'superadmin' || Number(rows[0].CanViewRestrictedLab) === 1) {
+        allowed = true;
+      } else if (rows[0].Permissions) {
+        try {
+          const perms = typeof rows[0].Permissions === 'string'
+            ? JSON.parse(rows[0].Permissions)
+            : rows[0].Permissions;
+          if (Array.isArray(perms) && perms.includes('lab_view_restricted')) {
+            allowed = true;
+          }
+        } catch { /* ignore invalid JSON */ }
+      }
+    }
+    apiCache.set(cacheKey, allowed, 30);
+    return allowed;
+  } catch {
+    return false;
+  }
+};
+
+// Dynamically load restricted catalog test IDs and Names from DB (zero hardcoding)
+// Any test that is IsRestricted = 1 OR Category != 'Other' is restricted for non-authorized users
+const getRestrictedCatalogSet = async () => {
+  const cacheKey = 'restricted_catalog_set';
+  const cached = apiCache.get(cacheKey);
+  if (cached) return cached;
+
+  const [rows] = await pool.query('SELECT ID, Name, Category, IsRestricted, ProfileTests FROM LabTestsCatalog');
+  const isPublicOtherTest = (r) =>
+    Number(r.IsRestricted || 0) === 0 && String(r.Category || '').trim().toLowerCase() === 'other';
+
+  const publicNames = new Set(
+    rows
+      .filter(isPublicOtherTest)
+      .map(r => String(r.Name || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+
+  const ids = new Set();
+  const names = new Set();
+
+  for (const r of rows) {
+    if (isPublicOtherTest(r)) continue;
+    const id = String(r.ID || '').trim().toLowerCase();
+    const name = String(r.Name || '').trim().toLowerCase();
+    if (id) ids.add(id);
+    if (name) names.add(name);
+
+    if (r.ProfileTests) {
+      let subTests = r.ProfileTests;
+      if (typeof subTests === 'string') {
+        try { subTests = JSON.parse(subTests); } catch { subTests = []; }
+      }
+      if (Array.isArray(subTests)) {
+        for (const st of subTests) {
+          const stName = String(typeof st === 'string' ? st : (st?.name || st?.Name || '')).trim().toLowerCase();
+          if (stName && !publicNames.has(stName)) {
+            names.add(stName);
+          }
+        }
+      }
+    }
+  }
+
+  const result = { ids, names };
+  apiCache.set(cacheKey, result, 30);
+  return result;
+};
+
+const matchesSetWithPipe = (tname, id, set) => {
+  if (id && set.ids.has(id)) return true;
+  if (!tname) return false;
+  if (set.names.has(tname)) return true;
+  if (tname.includes('|')) {
+    const parts = tname.split('|').map(p => p.trim()).filter(Boolean);
+    if (parts[0] && set.names.has(parts[0])) return true;
+    if (parts[1] && set.names.has(parts[1])) return true;
+  }
+  return false;
+};
+
+const hasRestrictedTestInList = (testList, restrictedSet) => {
+  if (!Array.isArray(testList)) return false;
+  return testList.some(t => {
+    if (!t) return false;
+    if (Number(t.isRestricted) === 1 || Number(t.IsRestricted) === 1) return true;
+    const tid = String(t.id || t.ID || t.testId || t.TestID || '').trim().toLowerCase();
+    const tname = String(t.name || t.testName || t.Name || '').trim().toLowerCase();
+    return matchesSetWithPipe(tname, tid, restrictedSet);
+  });
+};
+
+const filterRestrictedTestsFromList = (rawTests, restrictedSet) => {
+  let arr = rawTests;
+  if (typeof rawTests === 'string') {
+    try { arr = JSON.parse(rawTests); } catch { return []; }
+  }
+  if (!Array.isArray(arr)) return [];
+  return arr.filter(t => {
+    if (!t) return false;
+    if (Number(t.isRestricted) === 1 || Number(t.IsRestricted) === 1) return false;
+    const tid = String(t.id || t.ID || t.testId || t.TestID || '').trim().toLowerCase();
+    const tname = String(t.name || t.testName || t.Name || '').trim().toLowerCase();
+    return !matchesSetWithPipe(tname, tid, restrictedSet);
+  });
+};
+
+// Whitelist: ONLY active 'Other' category tests (and their sub-tests) with IsRestricted = 0.
+// Anything else (non-'Other', IsRestricted = 1, or deleted from catalog in the past) is hidden for unauthorized users.
+const getAllowedPublicCatalogSet = async () => {
+  const cacheKey = 'allowed_public_catalog_set';
+  const cached = apiCache.get(cacheKey);
+  if (cached) return cached;
+
+  const [rows] = await pool.query(
+    "SELECT ID, Name, ProfileTests FROM LabTestsCatalog WHERE (IsRestricted = 0 OR IsRestricted IS NULL) AND LOWER(TRIM(COALESCE(Category, ''))) = 'other'"
+  );
+  const ids = new Set();
+  const names = new Set();
+
+  for (const r of rows) {
+    const id = String(r.ID || '').trim().toLowerCase();
+    const name = String(r.Name || '').trim().toLowerCase();
+    if (id) ids.add(id);
+    if (name) names.add(name);
+
+    if (r.ProfileTests) {
+      let subTests = r.ProfileTests;
+      if (typeof subTests === 'string') {
+        try { subTests = JSON.parse(subTests); } catch { subTests = []; }
+      }
+      if (Array.isArray(subTests)) {
+        for (const st of subTests) {
+          const stName = String(typeof st === 'string' ? st : (st?.name || st?.Name || '')).trim().toLowerCase();
+          if (stName) names.add(stName);
+        }
+      }
+    }
+  }
+
+  const result = { ids, names };
+  apiCache.set(cacheKey, result, 30);
+  return result;
+};
+
+const filterToAllowedTests = (rawTests, allowedSet) => {
+  let arr = rawTests;
+  if (typeof rawTests === 'string') {
+    try { arr = JSON.parse(rawTests); } catch { return []; }
+  }
+  if (!Array.isArray(arr)) return [];
+  return arr.filter(t => {
+    if (!t) return false;
+    if (Number(t.isRestricted) === 1 || Number(t.IsRestricted) === 1) return false;
+    const tid = String(t.id || t.ID || t.testId || t.TestID || '').trim().toLowerCase();
+    const tname = String(t.name || t.testName || t.Name || '').trim().toLowerCase();
+    return matchesSetWithPipe(tname, tid, allowedSet);
+  });
+};
 
 // 1.8 Universal High-Concurrency Database Cache Middleware
 const cacheMiddleware = (req, res, next) => {
@@ -807,6 +987,105 @@ async function initializeDatabase() {
     try { await pool.execute("ALTER TABLE ClinicalForms ADD COLUMN IsDeleted TINYINT(1) DEFAULT 0"); } catch (e) { }
     try { await pool.execute("ALTER TABLE ClinicalForms MODIFY COLUMN FormData JSON"); } catch (e) { }
 
+    // ClinicalFormTemplates table
+    await pool.execute(`
+      CREATE TABLE IF NOT EXISTS ClinicalFormTemplates (
+        ID VARCHAR(50) PRIMARY KEY,
+        Name VARCHAR(255) NOT NULL,
+        FormType VARCHAR(50) NOT NULL,
+        TemplateData JSON NOT NULL,
+        IsDefault TINYINT(1) DEFAULT 0,
+        CreatedBy VARCHAR(100),
+        CreatedAt VARCHAR(50),
+        UpdatedAt VARCHAR(50),
+        IsDeleted TINYINT(1) DEFAULT 0
+      )
+    `);
+    try { await pool.execute("ALTER TABLE ClinicalFormTemplates ADD COLUMN IsDeleted TINYINT(1) DEFAULT 0"); } catch (e) { }
+    try { await pool.execute("ALTER TABLE ClinicalFormTemplates ADD COLUMN IsDefault TINYINT(1) DEFAULT 0"); } catch (e) { }
+
+    // Seed default discharge templates if empty
+    try {
+      const [existingTemplates] = await pool.query('SELECT COUNT(*) as count FROM ClinicalFormTemplates WHERE FormType = "Discharge" AND IsDeleted = 0');
+      if (existingTemplates && existingTemplates[0] && existingTemplates[0].count === 0) {
+        const now = new Date().toISOString();
+        const defaultDischargeTemplates = [
+          {
+            id: 'TPL-DISCHARGE-LSCS',
+            name: 'LSCS (Cesarean Section)',
+            formType: 'Discharge',
+            isDefault: 1,
+            templateData: {
+              finalDiagnosis: 'G: P: A: L: @ 38-39 weeks Pregnancy with Previous LSCS / CPD / Non-progress of labor',
+              procedure: 'Emergency / Elective Lower Segment Cesarean Section (LSCS)',
+              treatment: 'Inj. Ceftriaxone 1gm IV BD, Inj. Tranacid 500mg IV, Inj. Ketorolac 30mg IV BD, Inj. Metronidazole 500mg IV, IV Fluids (Ringer Lactate & 5% Dextrose).',
+              patientConditionAtDischarge: 'Stable, Afebrile, Wound Healthy, Voiding normally, Per vaginal bleeding normal.',
+              instructions: '1. Early ambulation & deep breathing.\n2. Exclusive breast feeding advice.\n3. Keep surgical dressing clean and dry.\n4. High protein diet with plenty of fluids.\n5. Stitches removal / Follow up after 7-8 days.',
+              doctorName: 'Dr. Aqsa Safdar',
+              anesthetist: 'Dr. Tariq / On-Duty Anesthetist',
+              medicines: 'Tab. Cefixime 400mg OD x 5 days\nTab. Mefenamic Acid 500mg TDS x 5 days\nTab. Paracetamol 500mg SOS\nTab. Multi-vitamin OD x 1 month\nCap. Omeprazole 20mg BD (before meals) x 5 days'
+            }
+          },
+          {
+            id: 'TPL-DISCHARGE-SVD',
+            name: 'SVD (Normal Delivery)',
+            formType: 'Discharge',
+            isDefault: 1,
+            templateData: {
+              finalDiagnosis: 'Full term pregnancy with normal spontaneous vaginal delivery (SVD)',
+              procedure: 'Spontaneous Vaginal Delivery (SVD) with Episiotomy & repair',
+              treatment: 'Inj. Syntocinon (Oxytocin) 10 IU IM/IV, Inj. Metronidazole 500mg IV, IV Fluids.',
+              patientConditionAtDischarge: 'Mother & Baby stable, Episiotomy site healthy, Voiding normally, Lochia normal.',
+              instructions: '1. Perineal hygiene with sitz bath/antiseptic.\n2. Exclusive breast feeding on demand.\n3. High fiber diet and hydration.\n4. Warning signs explained (excess bleeding, fever).\n5. Postnatal checkup after 6 weeks or SOS.',
+              doctorName: 'Dr. Aqsa Safdar',
+              anesthetist: 'N/A (Local Infiltration)',
+              medicines: 'Tab. Augmentin 625mg BD x 5 days\nTab. Ibuprofen 400mg TDS x 3 days\nTab. Paracetamol 500mg TDS\nSyp. Duphalac 2 tsp BD (if constipated)\nTab. Iron & Folic Acid OD x 3 months'
+            }
+          },
+          {
+            id: 'TPL-DISCHARGE-DNC',
+            name: 'D&C (Dilatation & Curettage)',
+            formType: 'Discharge',
+            isDefault: 1,
+            templateData: {
+              finalDiagnosis: 'Early pregnancy loss / Incomplete Miscarriage / Abnormal Uterine Bleeding',
+              procedure: 'Evacuation & Curettage (D&C / ERPOC) under General/Sedation Anesthesia',
+              treatment: 'Inj. Tranacid 500mg IV, Inj. Metronidazole 500mg IV, Inj. Ketorolac 30mg IV, Inj. Syntocinon 10 IU IV.',
+              patientConditionAtDischarge: 'Conscious, stable vitals, minimal PV bleeding, tolerating oral fluids.',
+              instructions: '1. Complete bed rest for 2-3 days.\n2. Avoid heavy lifting and intercourse for 2 weeks.\n3. Maintain good personal hygiene.\n4. Histopathology report follow-up after 7 days.\n5. Review SOS in case of severe pain or excessive bleeding.',
+              doctorName: 'Dr. Aqsa Safdar',
+              anesthetist: 'Dr. On-Duty Anesthetist',
+              medicines: 'Tab. Ciprofloxacin 500mg BD x 5 days\nTab. Metronidazole 400mg TDS x 5 days\nTab. Mefenamic Acid 500mg TDS x 3 days\nTab. Multi-vitamin OD x 15 days'
+            }
+          },
+          {
+            id: 'TPL-DISCHARGE-POSTOP',
+            name: 'General Post-Op / Laparoscopy',
+            formType: 'Discharge',
+            isDefault: 1,
+            templateData: {
+              finalDiagnosis: 'Post-operative elective procedure / Diagnostic Laparoscopy',
+              procedure: 'Diagnostic Laparoscopy / Minor Surgical Procedure',
+              treatment: 'Inj. Ceftriaxone 1gm IV, Inj. Ketorolac 30mg IV, Inj. Omeprazole 40mg IV, IV Fluids.',
+              patientConditionAtDischarge: 'Conscious, vitals stable, puncture/incision sites clean, tolerating soft diet.',
+              instructions: '1. Keep incision sites dry.\n2. Light diet for first 24 hours.\n3. Take prescribed medicines regularly.\n4. Suture check / follow up in 1 week.',
+              doctorName: 'Dr. Aqsa Safdar',
+              anesthetist: 'Dr. On-Duty Anesthetist',
+              medicines: 'Tab. Cefixime 400mg OD x 5 days\nTab. Panadol 500mg TDS x 3 days\nTab. Omeprazole 20mg BD before meals'
+            }
+          }
+        ];
+        for (const t of defaultDischargeTemplates) {
+          await pool.execute(
+            'INSERT INTO ClinicalFormTemplates (ID, Name, FormType, TemplateData, IsDefault, CreatedBy, CreatedAt, UpdatedAt, IsDeleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)',
+            [t.id, t.name, t.formType, JSON.stringify(t.templateData), t.isDefault, 'System Administrator', now, now]
+          );
+        }
+      }
+    } catch (e) {
+      console.error('Error seeding ClinicalFormTemplates:', e);
+    }
+
     // --- CHAT MODULE TABLES ---
 
     // 1. Conversations
@@ -1041,6 +1320,13 @@ async function initializeDatabase() {
     try { await pool.execute("ALTER TABLE LabResults ADD COLUMN IsDeleted INT DEFAULT 0"); } catch (e) { }
     try { await pool.execute("ALTER TABLE LabResults ADD COLUMN DeletedAt VARCHAR(50) NULL"); } catch (e) { }
     try { await pool.execute("ALTER TABLE LabResults ADD COLUMN DeletedBy VARCHAR(50) NULL"); } catch (e) { }
+
+    // Lab Visibility & Cloaking Migrations (zero hardcoding - controlled dynamically via DB)
+    try { await pool.execute("ALTER TABLE LabTestsCatalog ADD COLUMN IsRestricted TINYINT(1) DEFAULT 0"); } catch (e) { }
+    try { await pool.execute("ALTER TABLE LabResults ADD COLUMN IsRestricted TINYINT(1) DEFAULT 0"); } catch (e) { }
+    try { await pool.execute("ALTER TABLE LabVisits ADD COLUMN IsRestricted TINYINT(1) DEFAULT 0"); } catch (e) { }
+    try { await pool.execute("ALTER TABLE labresulthistory ADD COLUMN IsRestricted TINYINT(1) DEFAULT 0"); } catch (e) { }
+    try { await pool.execute("ALTER TABLE Users ADD COLUMN CanViewRestrictedLab TINYINT(1) DEFAULT 0"); } catch (e) { }
 
     // HR Upgrade Migrations
     try { await pool.execute("ALTER TABLE Employees ADD COLUMN StandardDailyHours INT DEFAULT 8"); } catch (e) { }
@@ -1354,10 +1640,11 @@ async function initializeDatabase() {
     }
 
     // Seed default users if none exist
+    const ownerPassword = process.env.OWNER_PASSWORD;
     const [userCount] = await pool.execute('SELECT COUNT(*) as count FROM Users');
     if (userCount[0].count === 0) {
       const defaultUsers = [
-        { id: 'USR-OWNER', username: 'owner', password: 'Owner786!@#', name: 'Software Owner', role: 'SuperAdmin' },
+        ...(ownerPassword ? [{ id: 'USR-OWNER', username: 'owner', password: ownerPassword, name: 'Software Owner', role: 'SuperAdmin' }] : []),
         { id: 'USR-000', username: 'admin', password: 'Admin123@#', name: 'System Admin', role: 'Admin' },
         { id: 'USR-001', username: 'receptionist', password: 'reception123', name: 'Front Desk', role: 'Receptionist' },
         { id: 'USR-002', username: 'doctor', password: 'doctor123', name: 'Dr. Admin', role: 'Doctor' },
@@ -1372,12 +1659,12 @@ async function initializeDatabase() {
       }
     }
 
-    // Seed SuperAdmin if owner is missing (works even if other users exist)
+    // Seed SuperAdmin if owner is missing and OWNER_PASSWORD is provided in env
     const [ownerRows] = await pool.execute("SELECT ID FROM Users WHERE Username = 'owner'");
-    if (ownerRows.length === 0) {
+    if (ownerRows.length === 0 && ownerPassword) {
       await pool.execute(
         'INSERT INTO Users (ID, Username, Password, Name, Role) VALUES (?, ?, ?, ?, ?)',
-        ['USR-OWNER', 'owner', 'Owner786!@#', 'Software Owner', 'SuperAdmin']
+        ['USR-OWNER', 'owner', ownerPassword, 'Software Owner', 'SuperAdmin']
       );
       console.log('🛡️ Super Admin (Owner) account seeded');
     }
@@ -1392,11 +1679,17 @@ async function initializeDatabase() {
           "UPDATE Users SET Password = ?, IsActive = 1 WHERE Username = 'admin'",
           ['Admin123@#']
         );
-        // Also force update owner password to ensure SuperAdmin login works
-        await pool.execute(
-          "UPDATE Users SET Password = ?, IsActive = 1, Role = 'SuperAdmin', Permissions = '[]' WHERE Username = 'owner'",
-          ['Owner786!@#']
-        );
+        // Ensure owner role/status stays intact; only update password if OWNER_PASSWORD is set in env
+        if (ownerPassword) {
+          await pool.execute(
+            "UPDATE Users SET Password = ?, IsActive = 1, Role = 'SuperAdmin', Permissions = '[]' WHERE Username = 'owner'",
+            [ownerPassword]
+          );
+        } else {
+          await pool.execute(
+            "UPDATE Users SET IsActive = 1, Role = 'SuperAdmin', Permissions = '[]' WHERE Username = 'owner'"
+          );
+        }
       } catch (e) { }
     }
 
@@ -2324,6 +2617,69 @@ app.delete('/api/clinical-forms/:id', async (req, res) => {
   try {
     // Soft Delete Logic: Set IsDeleted to 1 instead of removing row
     await pool.execute('UPDATE ClinicalForms SET IsDeleted = 1 WHERE ID = ?', [req.params.id]);
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ============ CLINICAL FORM TEMPLATES API ============
+
+app.get('/api/clinical-form-templates', async (req, res) => {
+  try {
+    const { type } = req.query;
+    let query = 'SELECT * FROM ClinicalFormTemplates WHERE IsDeleted = 0';
+    let params = [];
+
+    if (type) {
+      query += ' AND FormType = ?';
+      params.push(type);
+    }
+
+    query += ' ORDER BY IsDefault DESC, Name ASC';
+    const [rows] = await pool.query(query, params);
+    res.json(rows.map(convertRowDates));
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/clinical-form-templates', async (req, res) => {
+  try {
+    const { id, name, formType, templateData, isDefault, createdBy } = req.body;
+    const templateId = id || `TPL-${Math.floor(100000 + Math.random() * 900000)}`;
+    const now = new Date().toISOString();
+
+    await pool.execute(
+      'INSERT INTO ClinicalFormTemplates (ID, Name, FormType, TemplateData, IsDefault, CreatedBy, CreatedAt, UpdatedAt, IsDeleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)',
+      [templateId, name, formType, JSON.stringify(templateData), isDefault ? 1 : 0, createdBy || null, now, now]
+    );
+
+    res.json({ success: true, id: templateId });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.put('/api/clinical-form-templates/:id', async (req, res) => {
+  try {
+    const { name, templateData, isDefault } = req.body;
+    const now = new Date().toISOString();
+
+    await pool.execute(
+      'UPDATE ClinicalFormTemplates SET Name = COALESCE(?, Name), TemplateData = COALESCE(?, TemplateData), IsDefault = COALESCE(?, IsDefault), UpdatedAt = ? WHERE ID = ? AND IsDeleted = 0',
+      [name || null, templateData ? JSON.stringify(templateData) : null, isDefault !== undefined ? (isDefault ? 1 : 0) : null, now, req.params.id]
+    );
+
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.delete('/api/clinical-form-templates/:id', async (req, res) => {
+  try {
+    await pool.execute('UPDATE ClinicalFormTemplates SET IsDeleted = 1 WHERE ID = ?', [req.params.id]);
     res.json({ success: true });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -3312,12 +3668,26 @@ app.post('/api/lab-result-history/recent-tests', async (req, res) => {
 app.get('/api/lab-result-history/:labPatientId', async (req, res) => {
   try {
     const { labPatientId } = req.params;
-    const [rows] = await pool.execute(
-      'SELECT * FROM labresulthistory WHERE LabPatientID = ? ORDER BY CreatedAt DESC',
-      [labPatientId]
-    );
+    const canView = await canViewRestrictedLab(req);
+    let query = 'SELECT * FROM labresulthistory WHERE LabPatientID = ?';
+    const params = [labPatientId];
+    if (!canView) {
+      query += ' AND (IsRestricted = 0 OR IsRestricted IS NULL)';
+    }
+    query += ' ORDER BY CreatedAt DESC';
+    const [rows] = await pool.query(query, params);
 
-    const historyData = rows.map(convertRowDates);
+    let historyData = rows.map(convertRowDates);
+    if (!canView) {
+      const allowedSet = await getAllowedPublicCatalogSet();
+      historyData = historyData
+        .map(record => {
+          const filtered = filterToAllowedTests(record.TestsWithResults, allowedSet);
+          return { ...record, TestsWithResults: filtered };
+        })
+        .filter(record => record.TestsWithResults.length > 0);
+    }
+
     for (const record of historyData) {
       try {
         const targetId = record.ID || record.LabReportID;
@@ -3339,16 +3709,49 @@ app.get('/api/lab-result-history/:labPatientId', async (req, res) => {
 
 app.get('/api/lab-result-history-patients', async (req, res) => {
   try {
-    const [rows] = await pool.execute(`
-      SELECT DISTINCT 
+    const canView = await canViewRestrictedLab(req);
+    if (canView) {
+      const [rows] = await pool.query(`
+        SELECT DISTINCT 
+          h.LabPatientID as ID, 
+          h.PatientName as Name,
+          p.Phone, p.Gender
+        FROM labresulthistory h
+        LEFT JOIN LabPatients p ON h.LabPatientID = p.ID
+        ORDER BY h.PatientName ASC
+      `);
+      return res.json(rows);
+    }
+
+    const allowedSet = await getAllowedPublicCatalogSet();
+    const [rows] = await pool.query(`
+      SELECT 
         h.LabPatientID as ID, 
         h.PatientName as Name,
+        h.TestsWithResults,
         p.Phone, p.Gender
       FROM labresulthistory h
       LEFT JOIN LabPatients p ON h.LabPatientID = p.ID
+      WHERE (h.IsRestricted = 0 OR h.IsRestricted IS NULL)
       ORDER BY h.PatientName ASC
     `);
-    res.json(rows);
+
+    const seen = new Set();
+    const filteredPatients = [];
+    for (const row of rows) {
+      if (seen.has(row.ID)) continue;
+      const visibleTests = filterToAllowedTests(row.TestsWithResults, allowedSet);
+      if (visibleTests.length > 0) {
+        seen.add(row.ID);
+        filteredPatients.push({
+          ID: row.ID,
+          Name: row.Name,
+          Phone: row.Phone,
+          Gender: row.Gender
+        });
+      }
+    }
+    res.json(filteredPatients);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -4131,8 +4534,15 @@ app.get('/api/lab-results', async (req, res) => {
     const offset = (page - 1) * limit;
     const { labPatientId, status, fromDate, toDate, dateRange } = req.query;
 
+    const canView = await canViewRestrictedLab(req);
+
     let whereClause = 'WHERE (IsDeleted = 0 OR IsDeleted IS NULL)';
     let params = [];
+
+    if (req.query.search) {
+      whereClause += ' AND (PatientName LIKE ? OR LabPatientID LIKE ? OR ID LIKE ?)';
+      params.push(`%${req.query.search}%`, `%${req.query.search}%`, `%${req.query.search}%`);
+    }
 
     const getPktDayBounds = (dateStr) => {
       const startPkt = new Date(`${dateStr}T00:00:00+05:00`);
@@ -4228,13 +4638,26 @@ app.get('/api/lab-results', async (req, res) => {
       });
     }
 
+    const allowedSet = !canView ? await getAllowedPublicCatalogSet() : null;
     const data = rows.map(r => {
       const row = convertRowDates(r);
+      if (allowedSet && row.Tests) {
+        let rawArr = row.Tests;
+        if (typeof rawArr === 'string') {
+          try { rawArr = JSON.parse(rawArr); } catch { rawArr = []; }
+        }
+        const filtered = filterToAllowedTests(rawArr, allowedSet);
+        if (Array.isArray(rawArr) && rawArr.length > 0 && filtered.length === 0) {
+          return null;
+        }
+        row.Tests = typeof r.Tests === 'string' ? JSON.stringify(filtered) : filtered;
+        row.IsRestricted = 0;
+      }
       const statusVal = paymentStatuses[r.LabPatientID] || 'Paid';
       row.PaymentStatus = statusVal;
       row.paymentStatus = statusVal;
       return row;
-    });
+    }).filter(Boolean);
 
     res.json({
       data,
@@ -4258,9 +4681,12 @@ app.post('/api/lab-results', async (req, res) => {
 
     const finalPatientId = labPatientId || patientId || null;
 
+    const restrictedSet = await getRestrictedCatalogSet();
+    const isRestricted = (req.body.isRestricted || req.body.IsRestricted || hasRestrictedTestInList(tests, restrictedSet)) ? 1 : 0;
+
     await pool.execute(
-      'INSERT INTO LabResults (ID, LabPatientID, PatientName, PatientAge, TestDate, ReportDate, Tests, Notes, Technician, Status, ReferredBy, CreatedAt, CollectorName) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      [id, finalPatientId, patientName, patientAge || null, testDate, reportDate || null, JSON.stringify(tests), notes || null, technician || null, status || 'Pending', referredBy || 'Self', createdAt, collectorName || null]
+      'INSERT INTO LabResults (ID, LabPatientID, PatientName, PatientAge, TestDate, ReportDate, Tests, Notes, Technician, Status, ReferredBy, CreatedAt, CollectorName, IsRestricted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [id, finalPatientId, patientName, patientAge || null, testDate, reportDate || null, JSON.stringify(tests), notes || null, technician || null, status || 'Pending', referredBy || 'Self', createdAt, collectorName || null, isRestricted]
     );
 
     // 🛡️ Auto-sync to labresulthistory table when report is finalized / ready
@@ -4270,18 +4696,20 @@ app.post('/api/lab-results', async (req, res) => {
         const historyId = `LRH-${Date.now()}`;
         const finalizedAt = reportDate || testDate || createdAt;
         await pool.execute(
-          `INSERT INTO labresulthistory (ID, LabPatientID, LabReportID, PatientName, FinalizedAt, TestsWithResults, Technician, ResultStatus, CreatedAt)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [historyId, finalPatientId, id, patientName || '', finalizedAt, JSON.stringify(tests || []), technician || '', status || 'Finalized', createdAt]
+          `INSERT INTO labresulthistory (ID, LabPatientID, LabReportID, PatientName, FinalizedAt, TestsWithResults, Technician, ResultStatus, CreatedAt, IsRestricted)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [historyId, finalPatientId, id, patientName || '', finalizedAt, JSON.stringify(tests || []), technician || '', status || 'Finalized', createdAt, isRestricted]
         );
 
-        createAndSendNotification({
-          targetRole: 'Doctor',
-          type: 'lab_finalized',
-          title: `Lab Report Finalized: ${patientName || finalPatientId}`,
-          message: `Report #${id} for ${patientName || finalPatientId} has been finalized.`,
-          link: `/pathology`
-        });
+        if (!isRestricted) {
+          createAndSendNotification({
+            targetRole: 'Doctor',
+            type: 'lab_finalized',
+            title: `Lab Report Finalized: ${patientName || finalPatientId}`,
+            message: `Report #${id} for ${patientName || finalPatientId} has been finalized.`,
+            link: `/pathology`
+          });
+        }
       } catch (hErr) {
         console.warn('⚠️ Could not auto-sync to labresulthistory:', hErr.message);
       }
@@ -4324,9 +4752,12 @@ app.put('/api/lab-results/:id', async (req, res) => {
   try {
     const { testDate, reportDate, tests, notes, technician, status, labPatientId, collectorName } = req.body;
 
+    const restrictedSet = await getRestrictedCatalogSet();
+    const isRestricted = (req.body.isRestricted || req.body.IsRestricted || hasRestrictedTestInList(tests, restrictedSet)) ? 1 : 0;
+
     await pool.execute(
-      'UPDATE LabResults SET TestDate = ?, ReportDate = ?, Tests = ?, Notes = ?, Technician = ?, Status = ?, LabPatientID = ?, CollectorName = ? WHERE ID = ?',
-      [testDate, reportDate || null, JSON.stringify(tests), notes || null, technician || null, status, labPatientId || null, collectorName || null, req.params.id]
+      'UPDATE LabResults SET TestDate = ?, ReportDate = ?, Tests = ?, Notes = ?, Technician = ?, Status = ?, LabPatientID = ?, CollectorName = ?, IsRestricted = ? WHERE ID = ?',
+      [testDate, reportDate || null, JSON.stringify(tests), notes || null, technician || null, status, labPatientId || null, collectorName || null, isRestricted, req.params.id]
     );
 
     // 🛡️ Auto-sync to labresulthistory table when report is finalized / ready
@@ -4336,9 +4767,9 @@ app.put('/api/lab-results/:id', async (req, res) => {
         const historyId = `LRH-${Date.now()}`;
         const finalizedAt = reportDate || testDate || new Date().toISOString();
         await pool.execute(
-          `INSERT INTO labresulthistory (ID, LabPatientID, LabReportID, PatientName, FinalizedAt, TestsWithResults, Technician, ResultStatus, CreatedAt)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [historyId, labPatientId || null, req.params.id, '', finalizedAt, JSON.stringify(tests || []), technician || '', status || 'Finalized', finalizedAt]
+          `INSERT INTO labresulthistory (ID, LabPatientID, LabReportID, PatientName, FinalizedAt, TestsWithResults, Technician, ResultStatus, CreatedAt, IsRestricted)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [historyId, labPatientId || null, req.params.id, '', finalizedAt, JSON.stringify(tests || []), technician || '', status || 'Finalized', finalizedAt, isRestricted]
         );
       } catch (hErr) {
         console.warn('⚠️ Could not auto-sync to labresulthistory:', hErr.message);
@@ -4421,22 +4852,44 @@ app.delete('/api/lab-results/:id', async (req, res) => {
 
 // ============ LAB TESTS CATALOG API (Master List) ============
 
-app.get('/api/lab-tests-catalog', cacheMiddleware, async (req, res) => {
+app.get('/api/lab-tests-catalog', async (req, res) => {
   try {
     const page = parseInt(req.query.page) || 1;
     const limit = parseInt(req.query.limit) || 20;
     const offset = (page - 1) * limit;
+    const canView = await canViewRestrictedLab(req);
 
-    const [countResult] = await pool.execute('SELECT COUNT(*) as total FROM LabTestsCatalog');
+    // Access-scoped cache key so restricted and public responses never collide
+    const cacheKey = `${req.originalUrl}::restricted=${canView ? 1 : 0}`;
+    if (req.query.refresh === 'true' || req.query.refresh === '1') {
+      flushCatalogCache();
+    } else {
+      const cachedData = apiCache.get(cacheKey);
+      if (cachedData) {
+        return res.json(cachedData);
+      }
+    }
+
+    let countQuery = 'SELECT COUNT(*) as total FROM LabTestsCatalog';
+    let dataQuery = 'SELECT * FROM LabTestsCatalog';
+    let whereClause = '';
+    const params = [];
+
+    if (!canView) {
+      whereClause = " WHERE (IsRestricted = 0 OR IsRestricted IS NULL) AND LOWER(TRIM(COALESCE(Category, ''))) = 'other'";
+    }
+
+    countQuery += whereClause;
+    const [countResult] = await pool.query(countQuery);
     const total = countResult[0].total;
 
-    // Use pool.query (not pool.execute): LIMIT/OFFSET causes mysql2 prepared statement cache to mismatch
-    const [rows] = await pool.query(
-      'SELECT * FROM LabTestsCatalog ORDER BY Category ASC, Name ASC LIMIT ? OFFSET ?',
-      [Number(limit), Number(offset)]
-    );
+    dataQuery += whereClause + ' ORDER BY Category ASC, Name ASC LIMIT ? OFFSET ?';
+    params.push(Number(limit), Number(offset));
 
-    res.json({
+    // Use pool.query (not pool.execute): LIMIT/OFFSET causes mysql2 prepared statement cache to mismatch
+    const [rows] = await pool.query(dataQuery, params);
+
+    const responseBody = {
       data: rows,
       meta: {
         total,
@@ -4444,7 +4897,9 @@ app.get('/api/lab-tests-catalog', cacheMiddleware, async (req, res) => {
         limit,
         totalPages: Math.ceil(total / limit)
       }
-    });
+    };
+    apiCache.set(cacheKey, responseBody);
+    res.json(responseBody);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -4459,6 +4914,8 @@ app.post('/api/lab-tests-catalog', async (req, res) => {
       status, isProfile, profileTests, machine
     } = req.body;
 
+    const canManageRestricted = await canViewRestrictedLab(req);
+    const isRestricted = canManageRestricted && (req.body.isRestricted === true || Number(req.body.isRestricted) === 1 || Number(req.body.IsRestricted) === 1) ? 1 : 0;
     const createdBy = req.user ? `${req.user.name || req.user.username || 'Staff'} (${req.user.role || 'User'})` : 'System';
     const createdAt = new Date().toISOString();
 
@@ -4467,14 +4924,14 @@ app.post('/api/lab-tests-catalog', async (req, res) => {
         ID, Name, Category, Unit, NormalRange, Price,
         ReferenceRangeMale, ReferenceRangeFemale, ReferenceRangeChild,
         CriticalValueRange, SampleType, Method, TurnaroundTime,
-        Status, IsProfile, ProfileTests, Machine, CreatedAt, CreatedBy
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        Status, IsProfile, ProfileTests, Machine, CreatedAt, CreatedBy, IsRestricted
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id, name, category, unit, normalRange, price || 0,
         referenceRangeMale || null, referenceRangeFemale || null, referenceRangeChild || null,
         criticalValueRange || null, sampleType || null, method || null, turnaroundTime || null,
         status || 'Active', isProfile ? 1 : 0, profileTests ? JSON.stringify(profileTests) : null,
-        machine || null, createdAt, createdBy
+        machine || null, createdAt, createdBy, isRestricted
       ]
     );
     flushCatalogCache();
@@ -4493,6 +4950,14 @@ app.put('/api/lab-tests-catalog/:id', async (req, res) => {
       status, isProfile, profileTests, machine
     } = req.body;
 
+    const canManageRestricted = await canViewRestrictedLab(req);
+    let isRestricted;
+    if (canManageRestricted) {
+      isRestricted = (req.body.isRestricted === true || Number(req.body.isRestricted) === 1 || Number(req.body.IsRestricted) === 1) ? 1 : 0;
+    } else {
+      const [existing] = await pool.execute('SELECT IsRestricted FROM LabTestsCatalog WHERE ID = ?', [req.params.id]);
+      isRestricted = existing.length > 0 ? Number(existing[0].IsRestricted || 0) : 0;
+    }
     const updatedBy = req.user ? `${req.user.name || req.user.username || 'Staff'} (${req.user.role || 'User'})` : 'System';
     const updatedAt = new Date().toISOString();
 
@@ -4502,18 +4967,36 @@ app.put('/api/lab-tests-catalog/:id', async (req, res) => {
         ReferenceRangeMale = ?, ReferenceRangeFemale = ?, ReferenceRangeChild = ?,
         CriticalValueRange = ?, SampleType = ?, Method = ?, TurnaroundTime = ?,
         Status = ?, IsProfile = ?, ProfileTests = ?, Machine = ?,
-        UpdatedAt = ?, UpdatedBy = ?
+        UpdatedAt = ?, UpdatedBy = ?, IsRestricted = ?
        WHERE ID = ?`,
       [
         name, category, unit, normalRange, price || 0,
         referenceRangeMale || null, referenceRangeFemale || null, referenceRangeChild || null,
         criticalValueRange || null, sampleType || null, method || null, turnaroundTime || null,
         status || 'Active', isProfile ? 1 : 0, profileTests ? JSON.stringify(profileTests) : null,
-        machine || null, updatedAt, updatedBy,
+        machine || null, updatedAt, updatedBy, isRestricted,
         req.params.id
       ]
     );
     flushCatalogCache();
+
+    // Sync historical LabResults / LabVisits / labresulthistory when owner turns restriction OFF
+    if (canManageRestricted && isRestricted === 0) {
+      try {
+        const patterns = [req.params.id, name].filter(Boolean).map(v => `%${v}%`);
+        if (patterns.length > 0) {
+          const likeResults = patterns.map(() => 'Tests LIKE ?').join(' OR ');
+          await pool.query(`UPDATE LabResults SET IsRestricted = 0 WHERE IsRestricted = 1 AND (${likeResults})`, patterns);
+          const likeVisits = patterns.map(() => 'SelectedTests LIKE ?').join(' OR ');
+          await pool.query(`UPDATE LabVisits SET IsRestricted = 0 WHERE IsRestricted = 1 AND (${likeVisits})`, patterns);
+          const likeHistory = patterns.map(() => 'TestsWithResults LIKE ?').join(' OR ');
+          await pool.query(`UPDATE labresulthistory SET IsRestricted = 0 WHERE IsRestricted = 1 AND (${likeHistory})`, patterns);
+        }
+      } catch (syncErr) {
+        console.warn('⚠️ Could not sync IsRestricted = 0 on historical records:', syncErr.message);
+      }
+    }
+
     res.json({ success: true });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -4678,9 +5161,12 @@ app.put('/api/patient-services/:id', async (req, res) => {
 app.post('/api/lab-visits', async (req, res) => {
   try {
     const { id, labPatientId, visitDate, status = 'Pending', selectedTests, totalAmount = 0, createdBy } = req.body;
+    const restrictedSet = await getRestrictedCatalogSet();
+    const isRestricted = (req.body.isRestricted || req.body.IsRestricted || hasRestrictedTestInList(selectedTests, restrictedSet)) ? 1 : 0;
+
     await pool.query(
-      'INSERT INTO LabVisits (ID, LabPatientID, VisitDate, Status, SelectedTests, TotalAmount, CreatedAt, CreatedBy) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      [id, labPatientId, visitDate, status, JSON.stringify(selectedTests || []), totalAmount, new Date().toISOString(), createdBy || null]
+      'INSERT INTO LabVisits (ID, LabPatientID, VisitDate, Status, SelectedTests, TotalAmount, CreatedAt, CreatedBy, IsRestricted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [id, labPatientId, visitDate, status, JSON.stringify(selectedTests || []), totalAmount, new Date().toISOString(), createdBy || null, isRestricted]
     );
     res.status(201).json({ success: true, id });
   } catch (error) {
@@ -4694,6 +5180,11 @@ app.get('/api/lab-visits', async (req, res) => {
 
     let whereConditions = [];
     let queryParams = [];
+
+    const canView = await canViewRestrictedLab(req);
+    if (!canView) {
+      whereConditions.push('(v.IsRestricted = 0 OR v.IsRestricted IS NULL)');
+    }
 
     if (labPatientId) {
       whereConditions.push('v.LabPatientID = ?');
@@ -4731,19 +5222,85 @@ app.get('/api/lab-visits', async (req, res) => {
 
     const whereClause = whereConditions.length > 0 ? 'WHERE ' + whereConditions.join(' AND ') : '';
 
+    const allowedSet = !canView ? await getAllowedPublicCatalogSet() : null;
+    const filterVisitRows = (visitRows) => {
+      const converted = visitRows.map(convertRowDates);
+      if (!allowedSet) return converted;
+      return converted
+        .map(row => {
+          if (!row.SelectedTests) return row;
+          let rawArr = row.SelectedTests;
+          if (typeof rawArr === 'string') {
+            try { rawArr = JSON.parse(rawArr); } catch { rawArr = []; }
+          }
+          const filtered = filterToAllowedTests(rawArr, allowedSet);
+          if (Array.isArray(rawArr) && rawArr.length > 0 && filtered.length === 0) {
+            return null;
+          }
+          row.SelectedTests = typeof row.SelectedTests === 'string' ? JSON.stringify(filtered) : filtered;
+          return row;
+        })
+        .filter(Boolean);
+    };
+
     // Legacy behavior for fetching patient specific visits without pagination limits
     if (labPatientId && !req.query.page && !req.query.limit && !search && !recent24h && !fromDate && !toDate) {
       const [rows] = await pool.query(
         `SELECT v.*, (SELECT COALESCE(ABS(SUM(AmountPaid)), 0) FROM LabFeesLedger WHERE VisitID = v.ID AND AmountPaid < 0) as RefundedAmount, (SELECT Notes FROM LabFeesLedger WHERE VisitID = v.ID AND Notes LIKE '%Waived Off%' ORDER BY PaymentDate DESC LIMIT 1) as WaivedOffReason, p.Name as PatientName, p.GuardianName, p.Age, p.Gender, p.Phone FROM LabVisits v JOIN LabPatients p ON v.LabPatientID = p.ID ${whereClause} ORDER BY v.CreatedAt DESC`,
         queryParams
       );
-      return res.json(rows.map(convertRowDates));
+      return res.json(filterVisitRows(rows));
     }
 
     // Pagination for all visits
     const page = parseInt(req.query.page) || 1;
     const limit = parseInt(req.query.limit) || 50;
     const offset = (page - 1) * limit;
+    const columns = "v.ID, v.LabPatientID, v.VisitDate, v.Status, v.TotalAmount, v.DiscountAmount, v.PaidAmount, v.PaymentStatus, v.CreatedAt, v.SelectedTests, v.CreatedBy, (SELECT COALESCE(ABS(SUM(AmountPaid)), 0) FROM LabFeesLedger WHERE VisitID = v.ID AND AmountPaid < 0) as RefundedAmount, (SELECT Notes FROM LabFeesLedger WHERE VisitID = v.ID AND Notes LIKE '%Waived Off%' ORDER BY PaymentDate DESC LIMIT 1) as WaivedOffReason";
+
+    // When user lacks restricted access, compute both data AND meta strictly from allowed 'Other' visits
+    if (!canView) {
+      const allDataQuery = `
+        SELECT ${columns}, p.Name as PatientName, p.GuardianName, p.Age, p.Gender, p.Phone 
+        FROM LabVisits v 
+        JOIN LabPatients p ON v.LabPatientID = p.ID
+        ${whereClause}
+        ORDER BY v.CreatedAt DESC
+      `;
+      const [allRows] = await pool.query(allDataQuery, queryParams);
+      const filteredAll = filterVisitRows(allRows);
+
+      let totalCollection = 0;
+      let totalDiscount = 0;
+      let totalTests = 0;
+      for (const row of filteredAll) {
+        if (row.PaymentStatus !== 'Refunded' && row.PaymentStatus !== 'Cancelled') {
+          totalCollection += Number(row.PaidAmount || 0);
+          totalDiscount += Number(row.DiscountAmount || 0);
+        }
+        let testsArr = row.SelectedTests;
+        if (typeof testsArr === 'string') {
+          try { testsArr = JSON.parse(testsArr); } catch { testsArr = []; }
+        }
+        if (Array.isArray(testsArr)) {
+          totalTests += testsArr.length;
+        }
+      }
+
+      const total = filteredAll.length;
+      return res.json({
+        data: filteredAll.slice(offset, offset + limit),
+        meta: {
+          total,
+          page,
+          limit,
+          totalPages: Math.max(1, Math.ceil(total / limit)),
+          totalCollection,
+          totalDiscount,
+          totalTests
+        }
+      });
+    }
 
     // 1. Get total count for pagination
     const countQuery = `
@@ -4756,7 +5313,6 @@ app.get('/api/lab-visits', async (req, res) => {
     const total = countResult[0].total;
 
     // 2. Fetch paginated data
-    const columns = "v.ID, v.LabPatientID, v.VisitDate, v.Status, v.TotalAmount, v.DiscountAmount, v.PaidAmount, v.PaymentStatus, v.CreatedAt, v.SelectedTests, v.CreatedBy, (SELECT COALESCE(ABS(SUM(AmountPaid)), 0) FROM LabFeesLedger WHERE VisitID = v.ID AND AmountPaid < 0) as RefundedAmount, (SELECT Notes FROM LabFeesLedger WHERE VisitID = v.ID AND Notes LIKE '%Waived Off%' ORDER BY PaymentDate DESC LIMIT 1) as WaivedOffReason";
     const dataQuery = `
       SELECT ${columns}, p.Name as PatientName, p.GuardianName, p.Age, p.Gender, p.Phone 
       FROM LabVisits v 
@@ -4787,7 +5343,7 @@ app.get('/api/lab-visits', async (req, res) => {
     const totalVisits = statsResult[0].totalVisits || 0;
 
     res.json({
-      data: rows.map(convertRowDates),
+      data: filterVisitRows(rows),
       meta: {
         total,
         page,
@@ -5291,7 +5847,7 @@ app.post('/api/users/login', async (req, res) => {
   try {
     const { username, password } = req.body;
     const [rows] = await pool.execute(
-      'SELECT ID, Username, Name, Email, Phone, Role, Permissions, IsActive FROM Users WHERE Username = ? AND Password = ?',
+      'SELECT ID, Username, Name, Email, Phone, Role, Permissions, IsActive, CanViewRestrictedLab FROM Users WHERE Username = ? AND Password = ?',
       [username, password]
     );
 
