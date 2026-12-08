@@ -6570,16 +6570,24 @@ app.get('/debug-paths', (req, res) => {
 // ============ SERVE REACT FRONTEND ============
 // This hybrid logic ensures the frontend works regardless of whether backend is 
 // in the same folder as the build, or in a sibling nodejs/public_html structure.
-const isProdEnv = process.env.NODE_ENV === 'production';
+const isStagingDir = __dirname.includes('staging.salamaatclinic.com');
+const isProdDir = __dirname.includes('prod.salamaatclinic.com');
+const isProdEnv = process.env.NODE_ENV === 'production' && !isStagingDir;
 const possiblePaths = [
   process.env.FRONTEND_PATH || '',
-  // 1. Check relative to this app's own folder first (isolates prod vs staging automatically)
+  // 1. Check relative to this app's own folder & Hostinger hbuilds/versions/<id>/nodejs root (4 levels up = domain root)
+  path.resolve(__dirname, "..", "..", "..", "..", "public_html", "dist"),
+  path.resolve(__dirname, "..", "..", "..", "..", "public_html"),
   path.resolve(__dirname, "..", "public_html", "dist"),
   path.resolve(__dirname, "..", "public_html"),
+  path.resolve(__dirname, "..", "dist"),
   path.resolve(__dirname, "dist"),
   path.resolve(__dirname, "public_html"),
-  // 2. Domain-specific Hostinger paths
-  ...(isProdEnv ? [
+  // 2. Domain-specific Hostinger paths (isolated by directory / env)
+  ...(isStagingDir ? [
+    "/home/u345939801/domains/staging.salamaatclinic.com/public_html/dist",
+    "/home/u345939801/domains/staging.salamaatclinic.com/public_html",
+  ] : isProdDir || isProdEnv ? [
     "/home/u345939801/domains/prod.salamaatclinic.com/public_html/dist",
     "/home/u345939801/domains/prod.salamaatclinic.com/public_html",
   ] : [
