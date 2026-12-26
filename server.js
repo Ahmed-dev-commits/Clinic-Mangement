@@ -7131,22 +7131,45 @@ app.get('/api/attendance/monthly-summary', async (req, res) => {
       [month, year]
     );
 
-    // Also fetch overtime hours per employee for the month
+    // Also fetch overnight-safe overtime hours per employee for the month (1-hour lap)
     const [otRows] = await pool.query(
-      `SELECT 
-         a.EmployeeID,
-         FLOOR(SUM(TIME_TO_SEC(TIMEDIFF(a.CheckOut, e.ShiftEndTime))) / 3600) AS overtimeHours
+      `SELECT a.EmployeeID, a.CheckIn, a.CheckOut, e.ShiftStartTime, e.ShiftEndTime, e.StandardDailyHours
        FROM Attendance a
        JOIN Employees e ON a.EmployeeID = e.ID
        WHERE MONTH(a.Date) = ? AND YEAR(a.Date) = ?
-         AND a.CheckOut IS NOT NULL AND a.CheckOut > e.ShiftEndTime
-         AND e.Status = 'Active'
-       GROUP BY a.EmployeeID`,
+         AND a.Status IN ('Present', 'Late')
+         AND a.CheckIn IS NOT NULL AND a.CheckOut IS NOT NULL
+         AND e.Status = 'Active'`,
       [month, year]
     );
 
+    const toMins = (t) => {
+      if (!t) return null;
+      const [h, m] = String(t).split(':').map(Number);
+      return Number.isNaN(h) || Number.isNaN(m) ? null : h * 60 + m;
+    };
+    const extraMinsMap = {};
+    for (const r of otRows) {
+      const inM = toMins(r.CheckIn);
+      const outM = toMins(r.CheckOut);
+      if (inM === null || outM === null) continue;
+      let worked = outM - inM;
+      if (worked <= 0) worked += 24 * 60;
+      const sM = toMins(r.ShiftStartTime);
+      const eM = toMins(r.ShiftEndTime);
+      let expected = Number(r.StandardDailyHours || 8) * 60;
+      if (sM !== null && eM !== null) {
+        expected = eM - sM;
+        if (expected <= 0) expected += 24 * 60;
+      }
+      if (worked > expected) {
+        extraMinsMap[r.EmployeeID] = (extraMinsMap[r.EmployeeID] || 0) + (worked - expected);
+      }
+    }
     const otMap = {};
-    otRows.forEach(r => { otMap[r.EmployeeID] = parseFloat(r.overtimeHours) || 0; });
+    for (const [empId, mins] of Object.entries(extraMinsMap)) {
+      otMap[empId] = Math.floor(mins / 60);
+    }
 
     const result = rows.map(r => ({
       ...r,
