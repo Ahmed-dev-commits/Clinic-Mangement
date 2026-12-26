@@ -162,9 +162,9 @@ const authenticateToken = async (req, res, next) => {
     // When mounted at '/api', Express strips that prefix — req.path is RELATIVE
     // e.g. POST /api/users/login becomes req.path === '/users/login'
     const openPaths = ['/users/login', '/health', '/status'];
-    // Allow settings (needed for login page branding before auth)
+    // Allow GET settings (needed for login page branding before auth), but require auth for PUT/writes
     // Allow public routes (like patient report tracking) - Use originalUrl to be bulletproof against Hostinger's proxy
-    if (openPaths.includes(req.path) || req.path.startsWith('/settings/') || req.originalUrl.includes('/public/')) {
+    if (openPaths.includes(req.path) || (req.method === 'GET' && req.path.startsWith('/settings/')) || req.originalUrl.includes('/public/')) {
       return next();
     }
 
@@ -709,10 +709,28 @@ async function initializeDatabase() {
       )`
     ]);
 
+    // v9: Persistent MySQL storage for Attendance Photos (survives ephemeral redeploys)
+    await runMigration(9, 'AttendancePhotos Persistent Storage', [
+      `CREATE TABLE IF NOT EXISTS AttendancePhotos (
+        FileName VARCHAR(160) PRIMARY KEY,
+        MimeType VARCHAR(64) NOT NULL DEFAULT 'image/jpeg',
+        PhotoData MEDIUMTEXT NOT NULL,
+        CreatedAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )`
+    ]);
+
+    // v10: Convert AttendancePhotos.PhotoData to MEDIUMBLOB (raw binary, 33% smaller than base64)
+    await runMigration(10, 'AttendancePhotos MEDIUMBLOB Binary Storage', [
+      "ALTER TABLE AttendancePhotos MODIFY COLUMN PhotoData MEDIUMBLOB NOT NULL"
+    ]);
+
     // Purge attendance photos older than 90 days to keep DB compact
     try {
       await pool.execute(
         "UPDATE Attendance SET CheckInPhoto = NULL, CheckOutPhoto = NULL WHERE Date < DATE_SUB(CURDATE(), INTERVAL 90 DAY) AND (CheckInPhoto IS NOT NULL OR CheckOutPhoto IS NOT NULL)"
+      );
+      await pool.execute(
+        "DELETE FROM AttendancePhotos WHERE CreatedAt < DATE_SUB(NOW(), INTERVAL 90 DAY)"
       );
     } catch (purgeErr) {
       console.warn('Attendance photo retention cleanup skipped:', purgeErr.message);
@@ -2005,6 +2023,11 @@ app.get('/api/settings/:id', cacheMiddleware, async (req, res) => {
 app.put('/api/settings/:id', async (req, res) => {
   try {
     const { id } = req.params; // 'GLOBAL' or UserID
+    const roleLower = String(req.user?.role || '').trim().toLowerCase();
+    const isAdmin = ['admin', 'superadmin', 'owner'].includes(roleLower);
+    if ((id === 'GLOBAL' || id === 'SALARY_CONFIG') && !isAdmin) {
+      return res.status(403).json({ error: 'Only admins can modify clinic-wide settings.' });
+    }
     let data = req.body;
     const category = id === 'GLOBAL' ? 'Global' : 'User';
 
@@ -6160,32 +6183,76 @@ const attendancePhotosDir = path.resolve(__dirname, '..', 'salamaat_uploads', 'a
 const legacyAttendancePhotosDir = path.join(__dirname, 'uploads', 'attendance');
 app.use('/public/attendance', express.static(attendancePhotosDir));
 app.use('/public/attendance', express.static(legacyAttendancePhotosDir));
+app.use('/api/public/attendance', express.static(attendancePhotosDir));
+app.use('/api/public/attendance', express.static(legacyAttendancePhotosDir));
 
-function saveAttendancePhoto(employeeId, dateStr, type, dataUrl) {
+function decodeStoredPhotoBuffer(data) {
+  if (!data) return null;
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
+  // Backward-compat: if previous MEDIUMTEXT row held ASCII base64 bytes, decode to raw binary
+  const head = buf.slice(0, 6).toString('ascii');
+  if (head.startsWith('/9j/') || head.startsWith('iVBOR') || head.startsWith('UklGR')) {
+    return Buffer.from(buf.toString('utf8'), 'base64');
+  }
+  return buf;
+}
+
+const serveAttendancePhoto = async (req, res) => {
+  try {
+    const filename = path.basename(req.params.filename);
+    const [rows] = await pool.query('SELECT MimeType, PhotoData FROM AttendancePhotos WHERE FileName = ?', [filename]);
+    if (rows.length === 0) return res.status(404).end();
+    const imgBuf = decodeStoredPhotoBuffer(rows[0].PhotoData);
+    if (!imgBuf) return res.status(404).end();
+    res.setHeader('Content-Type', rows[0].MimeType || 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(imgBuf);
+  } catch (err) {
+    res.status(500).end();
+  }
+};
+app.get('/public/attendance/:filename', serveAttendancePhoto);
+app.get('/api/public/attendance/:filename', serveAttendancePhoto);
+
+async function saveAttendancePhoto(employeeId, dateStr, type, dataUrl) {
   const match = String(dataUrl || '').trim().match(/^data:image\/(jpeg|jpg|webp|png)(?:;[^;,]+)*;base64,([A-Za-z0-9+/=\s]+)$/i);
   if (!match) return null;
-  const ext = match[1].toLowerCase() === 'jpeg' ? 'jpg' : match[1].toLowerCase();
-  fs.mkdirSync(attendancePhotosDir, { recursive: true });
+  const rawType = match[1].toLowerCase();
+  const ext = rawType === 'jpeg' ? 'jpg' : rawType;
+  const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
   const safeEmpId = String(employeeId).replace(/[^a-zA-Z0-9_-]/g, '');
   const filename = `att_${safeEmpId}_${dateStr}_${type}.${ext}`;
-  const cleanB64 = match[2].replace(/\s+/g, '');
-  fs.writeFileSync(path.join(attendancePhotosDir, filename), Buffer.from(cleanB64, 'base64'));
+  const binaryBuf = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+
+  // Persist raw binary (MEDIUMBLOB) in MySQL AttendancePhotos
+  await pool.execute(
+    `INSERT INTO AttendancePhotos (FileName, MimeType, PhotoData)
+     VALUES (?, ?, ?)
+     ON DUPLICATE KEY UPDATE MimeType = VALUES(MimeType), PhotoData = VALUES(PhotoData), CreatedAt = CURRENT_TIMESTAMP`,
+    [filename, mime, binaryBuf]
+  );
+
   return `/public/attendance/${filename}`;
 }
 
-function resolveAttendancePhoto(storedVal) {
+async function resolveAttendancePhoto(storedVal) {
   if (!storedVal) return null;
   const val = String(storedVal).trim();
   if (val.startsWith('data:image/')) return val;
   if (val.startsWith('/public/attendance/')) {
     const filename = path.basename(val);
+    try {
+      const [rows] = await pool.query('SELECT FileName FROM AttendancePhotos WHERE FileName = ?', [filename]);
+      if (rows.length > 0) {
+        return `/public/attendance/${filename}`;
+      }
+    } catch (e) {
+      console.warn('AttendancePhotos lookup failed:', e.message);
+    }
     const primaryPath = path.join(attendancePhotosDir, filename);
     const legacyPath = path.join(legacyAttendancePhotosDir, filename);
-    const fullPath = fs.existsSync(primaryPath) ? primaryPath : fs.existsSync(legacyPath) ? legacyPath : null;
-    if (fullPath) {
-      const ext = path.extname(filename).slice(1).toLowerCase();
-      const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
-      return `data:${mime};base64,${fs.readFileSync(fullPath).toString('base64')}`;
+    if (fs.existsSync(primaryPath) || fs.existsSync(legacyPath)) {
+      return `/public/attendance/${filename}`;
     }
     return null;
   }
@@ -6216,10 +6283,38 @@ app.get('/api/attendance/:id/photo', async (req, res) => {
     if (!isAdmin && !isSelf) {
       return res.status(403).json({ error: 'Not authorized to view this attendance photo.' });
     }
-    res.json({ photo: resolveAttendancePhoto(row.photo) });
+    res.json({ photo: await resolveAttendancePhoto(row.photo) });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
+});
+
+function normalizeClientIp(ip) {
+  let s = String(ip || '').trim().replace(/^::ffff:/i, '');
+  // Strip port from IPv4:port (e.g. 39.58.157.80:54321)
+  if (/^\d{1,3}(\.\d{1,3}){3}:\d+$/.test(s)) {
+    s = s.split(':')[0];
+  }
+  return s;
+}
+
+function extractClientIps(req) {
+  const raw = [
+    req.headers['cf-connecting-ip'],
+    req.headers['x-real-ip'],
+    req.headers['x-forwarded-for'],
+    req.socket?.remoteAddress,
+    req.ip,
+  ]
+    .filter(Boolean)
+    .join(',');
+  return Array.from(new Set(raw.split(',').map(normalizeClientIp).filter(Boolean)));
+}
+
+app.get('/api/utils/client-ip', (req, res) => {
+  const ips = extractClientIps(req);
+  const publicIp = ips.find((ip) => ip !== '127.0.0.1' && ip !== '::1');
+  res.json({ ip: publicIp || ips[0] || '' });
 });
 
 app.post('/api/attendance/mark', async (req, res) => {
@@ -6268,7 +6363,8 @@ app.post('/api/attendance/mark', async (req, res) => {
 
     // 2. IP Security Validation for self attendance
     let isAuthorized = true;
-    let clientIpStr = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || req.ip || '');
+    const clientIps = extractClientIps(req);
+    let clientIpStr = clientIps.join(', ');
     try {
       const [settingsRows] = await pool.query("SELECT Data FROM AppSettings WHERE ID = 'GLOBAL'");
       if (settingsRows.length > 0 && settingsRows[0].Data) {
@@ -6276,8 +6372,9 @@ app.post('/api/attendance/mark', async (req, res) => {
 
         if (globalData.clinicIpAddress && globalData.clinicIpAddress.trim() !== '') {
           const requiredIp = globalData.clinicIpAddress.trim();
-          const allowedIps = requiredIp.split(',').map(ip => ip.trim()).filter(ip => ip.length > 0);
-          const isAllowedIP = allowedIps.some(ip => clientIpStr.includes(ip));
+          const allowedIps = requiredIp.split(',').map(normalizeClientIp).filter(Boolean);
+          const isLoopback = clientIps.length > 0 && clientIps.every((ip) => ip === '127.0.0.1' || ip === '::1');
+          const isAllowedIP = isLoopback || clientIps.some((cip) => allowedIps.includes(cip));
 
           if (!isAllowedIP) {
             console.log(`[ATTENDANCE BLOCKED] Required IP(s): ${requiredIp}, Client IP: ${clientIpStr}`);
@@ -6290,7 +6387,9 @@ app.post('/api/attendance/mark', async (req, res) => {
     }
 
     if (!isAuthorized) {
-      return res.status(403).json({ error: "You cannot mark the attendance right now. Please connect to the clinic's Wi-Fi network." });
+      return res.status(403).json({
+        error: `You cannot mark the attendance right now. Please connect to the clinic's Wi-Fi network.${clientIpStr ? ` (Detected IP: ${clientIpStr})` : ''}`,
+      });
     }
 
     // 3. Live Camera Photo Validation (strict <= 50 KB cap)
@@ -6381,7 +6480,7 @@ app.post('/api/attendance/mark', async (req, res) => {
 
     const isCheckOut = Boolean(existing && existing.CheckIn && !existing.CheckOut);
     if (isCheckOut) {
-      const checkOutPhotoLink = saveAttendancePhoto(EmployeeID, activeDate, 'out', photo);
+      const checkOutPhotoLink = await saveAttendancePhoto(EmployeeID, activeDate, 'out', photo);
       await pool.execute(
         `UPDATE Attendance
          SET CheckOut = ?, CheckOutPhoto = ?, MarkedByUserID = ?, ClientIP = ?
@@ -6423,7 +6522,7 @@ app.post('/api/attendance/mark', async (req, res) => {
       }
     }
 
-    const checkInPhotoLink = saveAttendancePhoto(EmployeeID, activeDate, 'in', photo);
+    const checkInPhotoLink = await saveAttendancePhoto(EmployeeID, activeDate, 'in', photo);
     await pool.execute(
       `INSERT INTO Attendance (EmployeeID, Date, Status, CheckIn, CheckOut, Notes, CheckInPhoto, MarkedByUserID, ClientIP)
        VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)
