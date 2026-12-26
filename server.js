@@ -1637,18 +1637,18 @@ async function initializeDatabase() {
         SuperAdmin: [
           'page_dashboard', 'page_super_admin', 'page_appointments', 'page_patients', 'page_fees', 'page_medicines',
           'page_pharmacy', 'page_prescriptions', 'page_lab_registration', 'page_lab_fees', 'page_lab_results',
-          'page_pathology', 'page_users', 'page_expenses', 'page_settings', 'page_hr', 'page_salary_settings',
+          'page_pathology', 'page_users', 'page_expenses', 'page_settings', 'page_my_hr', 'page_hr', 'page_payroll', 'page_salary_settings',
           'btn_manage_staff', 'page_clinical_forms'
         ],
         Admin: [
           'page_dashboard', 'page_appointments', 'page_patients', 'page_fees', 'page_medicines', 'page_pharmacy',
           'page_prescriptions', 'page_lab_registration', 'page_lab_fees', 'page_lab_results', 'page_pathology',
-          'page_users', 'page_expenses', 'page_settings', 'page_hr', 'page_salary_settings', 'btn_manage_staff',
+          'page_users', 'page_expenses', 'page_settings', 'page_my_hr', 'page_hr', 'page_payroll', 'page_salary_settings', 'btn_manage_staff',
           'page_clinical_forms'
         ],
-        Doctor: ['page_dashboard', 'page_appointments', 'page_patients', 'page_medicines', 'page_prescriptions', 'page_settings', 'page_clinical_forms'],
-        Receptionist: ['page_dashboard', 'page_appointments', 'page_patients', 'page_fees', 'page_pharmacy', 'page_expenses', 'page_settings', 'page_clinical_forms'],
-        LabTechnician: ['page_dashboard', 'page_lab_registration', 'page_lab_fees', 'page_lab_results', 'page_pathology', 'page_settings'],
+        Doctor: ['page_appointments', 'page_patients', 'page_medicines', 'page_prescriptions', 'page_my_hr', 'page_settings', 'page_clinical_forms'],
+        Receptionist: ['page_appointments', 'page_patients', 'page_fees', 'page_pharmacy', 'page_my_hr', 'page_expenses', 'page_settings', 'page_clinical_forms'],
+        LabTechnician: ['page_lab_registration', 'page_lab_fees', 'page_lab_results', 'page_pathology', 'page_my_hr', 'page_settings'],
       };
       for (const [roleName, permissions] of Object.entries(defaultRolePermissions)) {
         for (const perm of permissions) {
@@ -5643,7 +5643,9 @@ const ALL_PERMISSIONS = [
   { key: 'page_pathology', label: 'Pathology', group: 'Pages' },
   { key: 'page_lab_results', label: 'Lab Results (Legacy)', group: 'Pages' },
   { key: 'page_lab_management', label: 'Lab Management', group: 'Pages' },
+  { key: 'page_my_hr', label: 'My HR (Self Service)', group: 'Pages' },
   { key: 'page_hr', label: 'HR Management', group: 'Pages' },
+  { key: 'page_payroll', label: 'Monthly Payroll', group: 'Pages' },
   { key: 'page_salary_settings', label: 'Salary Rules', group: 'Pages' },
   { key: 'page_users', label: 'User Management', group: 'Pages' },
   { key: 'page_expenses', label: 'Daily Expenses', group: 'Pages' },
@@ -6315,10 +6317,58 @@ app.post('/api/attendance/mark', async (req, res) => {
       hour12: false,
     }).format(now);
 
-    const [existingRows] = await pool.query(
+    const [nh, nm] = pktTime.split(':').map(Number);
+    const nowMins = nh * 60 + nm;
+    const parseTimeMins = (t) => {
+      if (!t) return null;
+      const [h, m] = String(t).split(':').map(Number);
+      return Number.isNaN(h) || Number.isNaN(m) ? null : h * 60 + m;
+    };
+    const shiftStartMins = parseTimeMins(targetEmployee.ShiftStartTime) ?? 9 * 60;
+    const shiftEndMins = parseTimeMins(targetEmployee.ShiftEndTime) ?? 17 * 60;
+    const isOvernightShift = shiftEndMins <= shiftStartMins;
+    const earlyBufferMins = 30;
+
+    // Determine which shift date this timestamp belongs to (handles overnight shifts like 21:00 -> 08:00)
+    const prevDateObj = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const prevPktDate = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Karachi',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(prevDateObj);
+
+    let shiftDate = pktDate;
+    let inShiftWindow = false;
+    if (isOvernightShift) {
+      if (nowMins <= shiftEndMins) {
+        shiftDate = prevPktDate;
+        inShiftWindow = true;
+      } else if (nowMins >= shiftStartMins - earlyBufferMins) {
+        shiftDate = pktDate;
+        inShiftWindow = true;
+      }
+    } else {
+      shiftDate = pktDate;
+      inShiftWindow = nowMins >= Math.max(0, shiftStartMins - earlyBufferMins) && nowMins <= shiftEndMins;
+    }
+
+    // Check for an open overnight check-in from yesterday first (e.g. checking out after ShiftEndTime)
+    let activeDate = shiftDate;
+    let [existingRows] = await pool.query(
       'SELECT Status, CheckIn, CheckOut, CheckInPhoto, CheckOutPhoto FROM Attendance WHERE EmployeeID = ? AND Date = ?',
-      [EmployeeID, pktDate]
+      [EmployeeID, activeDate]
     );
+    if (isOvernightShift && activeDate === pktDate && (!existingRows[0] || !existingRows[0].CheckIn)) {
+      const [yestRows] = await pool.query(
+        'SELECT Status, CheckIn, CheckOut, CheckInPhoto, CheckOutPhoto FROM Attendance WHERE EmployeeID = ? AND Date = ?',
+        [EmployeeID, prevPktDate]
+      );
+      if (yestRows[0] && yestRows[0].CheckIn && !yestRows[0].CheckOut) {
+        activeDate = prevPktDate;
+        existingRows = yestRows;
+      }
+    }
     const existing = existingRows[0];
 
     if (existing && (existing.Status === 'Absent' || existing.Status === 'Leave')) {
@@ -6326,19 +6376,23 @@ app.post('/api/attendance/mark', async (req, res) => {
     }
 
     if (existing && existing.CheckIn && existing.CheckOut) {
-      return res.status(403).json({ error: 'Attendance for today is already completed and locked.' });
+      return res.status(403).json({ error: 'Attendance for this shift is already completed and locked.' });
     }
 
     const isCheckOut = Boolean(existing && existing.CheckIn && !existing.CheckOut);
     if (isCheckOut) {
-      const checkOutPhotoLink = saveAttendancePhoto(EmployeeID, pktDate, 'out', photo);
+      const checkOutPhotoLink = saveAttendancePhoto(EmployeeID, activeDate, 'out', photo);
       await pool.execute(
         `UPDATE Attendance
          SET CheckOut = ?, CheckOutPhoto = ?, MarkedByUserID = ?, ClientIP = ?
          WHERE EmployeeID = ? AND Date = ?`,
-        [pktTime, checkOutPhotoLink, String(req.user?.id || ''), clientIpStr.slice(0, 100), EmployeeID, pktDate]
+        [pktTime, checkOutPhotoLink, String(req.user?.id || ''), clientIpStr.slice(0, 100), EmployeeID, activeDate]
       );
       return res.json({ success: true, action: 'checkout', time: pktTime, status: existing.Status, photoUrl: checkOutPhotoLink });
+    }
+
+    if (!inShiftWindow) {
+      return res.status(403).json({ error: 'Check-in is only available during your scheduled shift hours.' });
     }
 
     // Check-in: derive Present / Grace time / Late from employee ShiftStartTime + SalaryConfig.graceMinutes
@@ -6360,26 +6414,21 @@ app.post('/api/attendance/mark', async (req, res) => {
     let computedStatus = 'Present';
     let computedNotes = Notes || null;
     if (targetEmployee.ShiftStartTime) {
-      const [sh, sm] = String(targetEmployee.ShiftStartTime).split(':').map(Number);
-      const [nh, nm] = pktTime.split(':').map(Number);
-      if (!Number.isNaN(sh) && !Number.isNaN(sm)) {
-        const shiftMins = sh * 60 + sm;
-        const nowMins = nh * 60 + nm;
-        if (nowMins > shiftMins + graceMins) {
-          computedStatus = 'Late';
-        } else if (graceMins > 0 && nowMins > shiftMins) {
-          computedStatus = 'Present';
-          if (!computedNotes) computedNotes = `Grace time (${graceMins} min)`;
-        }
+      const adjustedNowMins = isOvernightShift && nowMins < shiftStartMins - earlyBufferMins ? nowMins + 24 * 60 : nowMins;
+      if (adjustedNowMins > shiftStartMins + graceMins) {
+        computedStatus = 'Late';
+      } else if (graceMins > 0 && adjustedNowMins > shiftStartMins) {
+        computedStatus = 'Present';
+        if (!computedNotes) computedNotes = `Grace time (${graceMins} min)`;
       }
     }
 
-    const checkInPhotoLink = saveAttendancePhoto(EmployeeID, pktDate, 'in', photo);
+    const checkInPhotoLink = saveAttendancePhoto(EmployeeID, activeDate, 'in', photo);
     await pool.execute(
       `INSERT INTO Attendance (EmployeeID, Date, Status, CheckIn, CheckOut, Notes, CheckInPhoto, MarkedByUserID, ClientIP)
        VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE Status = VALUES(Status), CheckIn = VALUES(CheckIn), Notes = VALUES(Notes), CheckInPhoto = VALUES(CheckInPhoto), MarkedByUserID = VALUES(MarkedByUserID), ClientIP = VALUES(ClientIP)`,
-      [EmployeeID, pktDate, computedStatus, pktTime, computedNotes, checkInPhotoLink, String(req.user?.id || ''), clientIpStr.slice(0, 100)]
+      [EmployeeID, activeDate, computedStatus, pktTime, computedNotes, checkInPhotoLink, String(req.user?.id || ''), clientIpStr.slice(0, 100)]
     );
     res.json({ success: true, action: 'checkin', time: pktTime, status: computedStatus, notes: computedNotes, photoUrl: checkInPhotoLink });
   } catch (error) {
