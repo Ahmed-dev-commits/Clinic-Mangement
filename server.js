@@ -787,6 +787,19 @@ async function initializeDatabase() {
       )`
     ]);
 
+    // v13: Deduplicate any historical duplicate (EmployeeID, Date) rows in Attendance and ensure unique key
+    await runMigration(13, 'Attendance Unique EmployeeID+Date Enforcement', [
+      `DELETE a1 FROM Attendance a1
+       INNER JOIN Attendance a2
+         ON a1.EmployeeID = a2.EmployeeID
+        AND a1.Date = a2.Date
+        AND (
+          FIELD(a1.Status, 'Absent', 'Leave', 'Late', 'Present') < FIELD(a2.Status, 'Absent', 'Leave', 'Late', 'Present')
+          OR (a1.Status = a2.Status AND a1.ID < a2.ID)
+        )`,
+      `ALTER TABLE Attendance ADD UNIQUE KEY emp_date (EmployeeID, Date)`
+    ]);
+
     // Purge attendance photos older than 90 days to keep DB compact
     try {
       await pool.execute(
@@ -7250,14 +7263,34 @@ async function computeAndUpsertEmployeePayroll(emp, month, year, options = {}) {
       : Number(config.paidLeavesPerMonth || 0);
   const absentDeductionEnabled = config.absentDeductionEnabled !== false;
 
-  // Get attendance stats for the month
-  const [attendanceStats] = await pool.query(
-    "SELECT Status, COUNT(*) as count FROM Attendance WHERE EmployeeID = ? AND MONTH(Date) = ? AND YEAR(Date) = ? GROUP BY Status",
+  // Fetch individual attendance rows and deduplicate strictly to 1 status per calendar date
+  const [rawAttRows] = await pool.query(
+    'SELECT ID, Date, Status, CheckIn, CheckOut FROM Attendance WHERE EmployeeID = ? AND MONTH(Date) = ? AND YEAR(Date) = ? ORDER BY ID ASC',
     [emp.ID, month, year]
   );
 
+  const statusPriority = { Absent: 1, Leave: 2, Late: 3, Present: 4 };
+  const attByDate = new Map();
+  for (const r of rawAttRows) {
+    const iso = r.Date instanceof Date ? getPktDate(r.Date) : String(r.Date).slice(0, 10);
+    if (!iso) continue;
+    const prev = attByDate.get(iso);
+    if (!prev) {
+      attByDate.set(iso, r);
+    } else {
+      const pNew = statusPriority[r.Status] || 0;
+      const pPrev = statusPriority[prev.Status] || 0;
+      if (pNew > pPrev || (pNew === pPrev && Number(r.ID) > Number(prev.ID))) {
+        attByDate.set(iso, r);
+      }
+    }
+  }
+  const attRows = Array.from(attByDate.values());
+
   const stats = { Present: 0, Absent: 0, Leave: 0, Late: 0 };
-  attendanceStats.forEach(s => { stats[s.Status] = s.count || 0; });
+  for (const r of attRows) {
+    if (stats[r.Status] !== undefined) stats[r.Status] += 1;
+  }
 
   const presentOnlyDays = stats.Present || 0;
   const lateDays = stats.Late || 0;
@@ -7288,12 +7321,6 @@ async function computeAndUpsertEmployeePayroll(emp, month, year, options = {}) {
   const perDaySalary = Number(emp.BasicSalary || 0) / workingDays;
   const hourlyRate = stdDailyHours > 0 ? perDaySalary / stdDailyHours : 0;
   const absenceDeduction = Math.round(perDaySalary * totalDeductibleDays);
-
-  // Fetch individual attendance rows with CheckIn/CheckOut to evaluate short hours (early checkout) & shift OT
-  const [attRows] = await pool.query(
-    'SELECT Date, Status, CheckIn, CheckOut FROM Attendance WHERE EmployeeID = ? AND MONTH(Date) = ? AND YEAR(Date) = ?',
-    [emp.ID, month, year]
-  );
 
   const toMins = (t) => {
     if (!t) return null;
@@ -7533,11 +7560,11 @@ app.get('/api/attendance/monthly-summary', async (req, res) => {
          e.Name AS EmployeeName,
          e.Designation,
          e.ShiftEndTime,
-         SUM(CASE WHEN a.Status = 'Present' THEN 1 ELSE 0 END) AS presentDays,
-         SUM(CASE WHEN a.Status = 'Absent'  THEN 1 ELSE 0 END) AS absentDays,
-         SUM(CASE WHEN a.Status = 'Late'    THEN 1 ELSE 0 END) AS lateDays,
-         SUM(CASE WHEN a.Status = 'Leave'   THEN 1 ELSE 0 END) AS leaveDays,
-         COUNT(*)                                               AS totalMarked
+         COUNT(DISTINCT CASE WHEN a.Status = 'Present' THEN a.Date END) AS presentDays,
+         COUNT(DISTINCT CASE WHEN a.Status = 'Absent'  THEN a.Date END) AS absentDays,
+         COUNT(DISTINCT CASE WHEN a.Status = 'Late'    THEN a.Date END) AS lateDays,
+         COUNT(DISTINCT CASE WHEN a.Status = 'Leave'   THEN a.Date END) AS leaveDays,
+         COUNT(DISTINCT a.Date)                                         AS totalMarked
        FROM Attendance a
        JOIN Employees e ON a.EmployeeID = e.ID
        WHERE MONTH(a.Date) = ? AND YEAR(a.Date) = ?
