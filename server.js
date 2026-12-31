@@ -6982,8 +6982,7 @@ app.get('/api/advances', async (req, res) => {
     const columns = 'ID, EmployeeID, Date, Amount, Description, Status, ApprovedBy, ApprovalTime';
     const [rows] = await pool.query(`SELECT ${columns} FROM AdvancePayments ${whereClause} ORDER BY Date DESC`, params);
     const converted = rows.map(convertRowDates);
-    if (converted.length > 0)
-      res.json(converted);
+    res.json(converted);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
