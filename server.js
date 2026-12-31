@@ -593,6 +593,38 @@ const getPktDayBounds = (dateStr) => {
   return { startUtc: startPkt.toISOString(), endUtc: endPkt.toISOString() };
 };
 
+const PKT_TIMEZONE = 'Asia/Karachi';
+
+const getPktDate = (date = new Date()) =>
+  new Intl.DateTimeFormat('en-CA', {
+    timeZone: PKT_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
+
+const getPktTime = (date = new Date()) =>
+  new Intl.DateTimeFormat('en-GB', {
+    timeZone: PKT_TIMEZONE,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).format(date);
+
+const getPktDateTimeSql = (date = new Date()) => `${getPktDate(date)} ${getPktTime(date)}`;
+
+const getPktYearMonth = (date = new Date()) => {
+  const [year, month] = getPktDate(date).split('-').map(Number);
+  return { year, month };
+};
+
+const addDaysIso = (iso, deltaDays) => {
+  const [y, m, d] = String(iso).slice(0, 10).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+};
+
 const getNowPKT = () => {
   // Return the current ISO string but ensuring we treat the system clock as Z 
   // and manually creating the PKT representation if needed, 
@@ -722,6 +754,37 @@ async function initializeDatabase() {
     // v10: Convert AttendancePhotos.PhotoData to MEDIUMBLOB (raw binary, 33% smaller than base64)
     await runMigration(10, 'AttendancePhotos MEDIUMBLOB Binary Storage', [
       "ALTER TABLE AttendancePhotos MODIFY COLUMN PhotoData MEDIUMBLOB NOT NULL"
+    ]);
+
+    // v11: DutyRoster table for per-day staff shift scheduling
+    await runMigration(11, 'DutyRoster Per-Day Shift Scheduling', [
+      `CREATE TABLE IF NOT EXISTS DutyRoster (
+        ID VARCHAR(80) PRIMARY KEY,
+        EmployeeID VARCHAR(50) NOT NULL,
+        DutyDate DATE NOT NULL,
+        ShiftID VARCHAR(32) NOT NULL,
+        StartTime TIME NULL,
+        EndTime TIME NULL,
+        IsDayOff TINYINT(1) NOT NULL DEFAULT 0,
+        UpdatedBy VARCHAR(100) NULL,
+        UpdatedAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_roster_emp_date (EmployeeID, DutyDate)
+      )`
+    ]);
+
+    // v12: ShiftSwapRequests table for staff shift swap & double-duty cover requests
+    await runMigration(12, 'ShiftSwapRequests Table', [
+      `CREATE TABLE IF NOT EXISTS ShiftSwapRequests (
+        ID VARCHAR(50) PRIMARY KEY,
+        RequesterID VARCHAR(50) NOT NULL,
+        TargetEmployeeID VARCHAR(50) NOT NULL,
+        SwapDate DATE NOT NULL,
+        SwapType VARCHAR(16) NOT NULL DEFAULT 'swap',
+        Reason TEXT NULL,
+        Status VARCHAR(20) NOT NULL DEFAULT 'Pending',
+        ApprovedBy VARCHAR(100) NULL,
+        CreatedAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )`
     ]);
 
     // Purge attendance photos older than 90 days to keep DB compact
@@ -1655,13 +1718,13 @@ async function initializeDatabase() {
         SuperAdmin: [
           'page_dashboard', 'page_super_admin', 'page_appointments', 'page_patients', 'page_fees', 'page_medicines',
           'page_pharmacy', 'page_prescriptions', 'page_lab_registration', 'page_lab_fees', 'page_lab_results',
-          'page_pathology', 'page_users', 'page_expenses', 'page_settings', 'page_my_hr', 'page_hr', 'page_payroll', 'page_salary_settings',
+          'page_pathology', 'page_users', 'page_expenses', 'page_settings', 'page_my_hr', 'page_hr', 'page_roster', 'page_payroll', 'page_salary_settings',
           'btn_manage_staff', 'page_clinical_forms'
         ],
         Admin: [
           'page_dashboard', 'page_appointments', 'page_patients', 'page_fees', 'page_medicines', 'page_pharmacy',
           'page_prescriptions', 'page_lab_registration', 'page_lab_fees', 'page_lab_results', 'page_pathology',
-          'page_users', 'page_expenses', 'page_settings', 'page_my_hr', 'page_hr', 'page_payroll', 'page_salary_settings', 'btn_manage_staff',
+          'page_users', 'page_expenses', 'page_settings', 'page_my_hr', 'page_hr', 'page_roster', 'page_payroll', 'page_salary_settings', 'btn_manage_staff',
           'page_clinical_forms'
         ],
         Doctor: ['page_appointments', 'page_patients', 'page_medicines', 'page_prescriptions', 'page_my_hr', 'page_settings', 'page_clinical_forms'],
@@ -1694,7 +1757,7 @@ async function initializeDatabase() {
       const saPermissions = [
         'page_dashboard', 'page_super_admin', 'page_appointments', 'page_patients', 'page_fees', 'page_medicines',
         'page_pharmacy', 'page_prescriptions', 'page_lab_registration', 'page_lab_fees', 'page_lab_results',
-        'page_pathology', 'page_users', 'page_expenses', 'page_settings', 'page_hr', 'page_salary_settings',
+        'page_pathology', 'page_users', 'page_expenses', 'page_settings', 'page_hr', 'page_roster', 'page_salary_settings',
         'btn_manage_staff', 'page_clinical_forms'
       ];
 
@@ -5668,6 +5731,7 @@ const ALL_PERMISSIONS = [
   { key: 'page_lab_management', label: 'Lab Management', group: 'Pages' },
   { key: 'page_my_hr', label: 'My HR (Self Service)', group: 'Pages' },
   { key: 'page_hr', label: 'HR Management', group: 'Pages' },
+  { key: 'page_roster', label: 'Duty Roster', group: 'Pages' },
   { key: 'page_payroll', label: 'Monthly Payroll', group: 'Pages' },
   { key: 'page_salary_settings', label: 'Salary Rules', group: 'Pages' },
   { key: 'page_users', label: 'User Management', group: 'Pages' },
@@ -6150,9 +6214,140 @@ app.delete('/api/employees/:id', async (req, res) => {
 });
 
 // --- Attendance ---
+// Automatically mark active staff as Absent once their scheduled shift end time has passed in PKT without check-in
+async function autoMarkMissedShiftsAsAbsent({ startDate, endDate, employeeId } = {}) {
+  try {
+    const now = new Date();
+    const pktToday = getPktDate(now);
+    const pktYesterday = addDaysIso(pktToday, -1);
+    const pktTime = getPktTime(now);
+    const [nh, nm] = pktTime.split(':').map(Number);
+    const nowMins = (nh || 0) * 60 + (nm || 0);
+
+    const effStart = startDate ? String(startDate).slice(0, 10) : pktYesterday;
+    const rawEnd = endDate ? String(endDate).slice(0, 10) : pktToday;
+    const effEnd = rawEnd > pktToday ? pktToday : rawEnd;
+    if (!effStart || effStart > effEnd) return 0;
+
+    const toMins = (t) => {
+      if (!t) return null;
+      const [h, m] = String(t).split(':').map(Number);
+      return Number.isNaN(h) || Number.isNaN(m) ? null : h * 60 + m;
+    };
+
+    const empSql = employeeId
+      ? "SELECT ID, JoiningDate, ShiftStartTime, ShiftEndTime FROM Employees WHERE Status = 'Active' AND ID = ?"
+      : "SELECT ID, JoiningDate, ShiftStartTime, ShiftEndTime FROM Employees WHERE Status = 'Active'";
+    const [employees] = await pool.query(empSql, employeeId ? [employeeId] : []);
+    if (employees.length === 0) return 0;
+
+    const rosterParams = [effStart, effEnd];
+    let rosterWhere = 'DutyDate BETWEEN ? AND ?';
+    if (employeeId) {
+      rosterWhere += ' AND EmployeeID = ?';
+      rosterParams.push(employeeId);
+    }
+    const [rosterRows] = await pool.query(
+      `SELECT EmployeeID, DutyDate, ShiftID, StartTime, EndTime, IsDayOff FROM DutyRoster WHERE ${rosterWhere}`,
+      rosterParams
+    );
+    const rosterMap = new Map();
+    for (const r of rosterRows) {
+      const iso = r.DutyDate instanceof Date ? getPktDate(r.DutyDate) : String(r.DutyDate).slice(0, 10);
+      rosterMap.set(`${r.EmployeeID}|${iso}`, r);
+    }
+
+    const attParams = [effStart, effEnd];
+    let attWhere = 'Date BETWEEN ? AND ?';
+    if (employeeId) {
+      attWhere += ' AND EmployeeID = ?';
+      attParams.push(employeeId);
+    }
+    const [attRows] = await pool.query(`SELECT EmployeeID, Date FROM Attendance WHERE ${attWhere}`, attParams);
+    const existingSet = new Set();
+    for (const a of attRows) {
+      const iso = a.Date instanceof Date ? getPktDate(a.Date) : String(a.Date).slice(0, 10);
+      existingSet.add(`${a.EmployeeID}|${iso}`);
+    }
+
+    const leaveParams = [effEnd, effStart];
+    let leaveWhere = "Status = 'Approved' AND StartDate <= ? AND EndDate >= ?";
+    if (employeeId) {
+      leaveWhere += ' AND EmployeeID = ?';
+      leaveParams.push(employeeId);
+    }
+    const [leaveRows] = await pool.query(
+      `SELECT EmployeeID, StartDate, EndDate FROM LeaveRequests WHERE ${leaveWhere}`,
+      leaveParams
+    );
+    const leaveMap = new Map();
+    for (const lv of leaveRows) {
+      const sIso = lv.StartDate instanceof Date ? getPktDate(lv.StartDate) : String(lv.StartDate).slice(0, 10);
+      const eIso = lv.EndDate instanceof Date ? getPktDate(lv.EndDate) : String(lv.EndDate).slice(0, 10);
+      if (!leaveMap.has(lv.EmployeeID)) leaveMap.set(lv.EmployeeID, []);
+      leaveMap.get(lv.EmployeeID).push({ sIso, eIso });
+    }
+
+    let inserted = 0;
+    for (const emp of employees) {
+      const joinedIso = emp.JoiningDate
+        ? (emp.JoiningDate instanceof Date ? getPktDate(emp.JoiningDate) : String(emp.JoiningDate).slice(0, 10))
+        : '1900-01-01';
+      const empLeaves = leaveMap.get(emp.ID) || [];
+      const loopStart = joinedIso > effStart ? joinedIso : effStart;
+
+      for (let d = loopStart; d <= effEnd; d = addDaysIso(d, 1)) {
+        if (existingSet.has(`${emp.ID}|${d}`)) continue;
+        if (empLeaves.some((lv) => d >= lv.sIso && d <= lv.eIso)) continue;
+
+        const rostered = rosterMap.get(`${emp.ID}|${d}`);
+        const isDayOff = rostered ? Boolean(rostered.IsDayOff || rostered.ShiftID === 'off') : false;
+        if (isDayOff) continue;
+
+        const startRaw = rostered ? rostered.StartTime : (emp.ShiftStartTime || '09:00:00');
+        const endRaw = rostered ? rostered.EndTime : (emp.ShiftEndTime || '17:00:00');
+        const startMins = toMins(startRaw) ?? 9 * 60;
+        const endMins = toMins(endRaw) ?? 17 * 60;
+        const isOvernight = endMins <= startMins;
+
+        let shiftEnded = false;
+        if (d < pktYesterday) {
+          shiftEnded = true;
+        } else if (d === pktYesterday) {
+          shiftEnded = !isOvernight || nowMins > endMins;
+        } else if (d === pktToday) {
+          shiftEnded = !isOvernight && nowMins > endMins;
+        }
+
+        if (!shiftEnded) continue;
+
+        const [resInsert] = await pool.execute(
+          `INSERT IGNORE INTO Attendance (EmployeeID, Date, Status, Notes)
+           VALUES (?, ?, 'Absent', 'Auto-marked Absent (shift ended without check-in)')`,
+          [emp.ID, d]
+        );
+        if (resInsert.affectedRows > 0) inserted += 1;
+      }
+    }
+    return inserted;
+  } catch (err) {
+    console.error('autoMarkMissedShiftsAsAbsent error:', err.message);
+    return 0;
+  }
+}
+
 app.get('/api/attendance', async (req, res) => {
   try {
     const { date, employeeId, startDate, endDate } = req.query;
+    if (date) {
+      await autoMarkMissedShiftsAsAbsent({ startDate: date, endDate: date, employeeId });
+    } else if (startDate && endDate) {
+      await autoMarkMissedShiftsAsAbsent({ startDate, endDate, employeeId });
+    } else {
+      const pktToday = getPktDate(new Date());
+      await autoMarkMissedShiftsAsAbsent({ startDate: addDaysIso(pktToday, -1), endDate: pktToday, employeeId });
+    }
+
     let whereClause = 'WHERE 1=1';
     let params = [];
 
@@ -6317,6 +6512,19 @@ app.get('/api/utils/client-ip', (req, res) => {
   res.json({ ip: publicIp || ips[0] || '' });
 });
 
+// Server-authoritative PKT clock for HR module (prevents client clock/timezone drift)
+app.get('/api/hr/time', (req, res) => {
+  const now = new Date();
+  const pktDate = getPktDate(now);
+  const pktTime = getPktTime(now);
+  res.json({
+    pktDate,
+    pktTime,
+    pktMonth: pktDate.slice(0, 7),
+    serverMs: now.getTime(),
+  });
+});
+
 app.post('/api/attendance/mark', async (req, res) => {
   try {
     const { EmployeeID, Date: recordDate, Status, CheckIn, CheckOut, Notes, photo } = req.body;
@@ -6341,7 +6549,7 @@ app.post('/api/attendance/mark', async (req, res) => {
           error: 'You are not allowed to mark attendance for another staff member.',
         });
       }
-      const targetDate = recordDate || new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Karachi' }).format(new Date());
+      const targetDate = recordDate || getPktDate(new Date());
       const [existing] = await pool.query(
         'SELECT Status FROM Attendance WHERE EmployeeID = ? AND Date = ?',
         [EmployeeID, targetDate]
@@ -6394,27 +6602,16 @@ app.post('/api/attendance/mark', async (req, res) => {
 
     // 3. Live Camera Photo Validation (strict <= 50 KB cap)
     if (typeof photo !== 'string' || !/^data:image\/(jpeg|jpg|webp|png);base64,[A-Za-z0-9+/=]+$/.test(photo)) {
-      return res.status(400).json({ error: 'A live camera photo is required to mark attendance.' });
+      return res.status(400).json({ error: 'Cannot Mark The Attendence, Already Marked' });
     }
     if (photo.length > 68000) {
       return res.status(413).json({ error: 'Captured photo exceeds the 50 KB size limit.' });
     }
 
-    // 4. Server-side PKT Clock (prevents client clock tampering)
+    // 4. Server-side PKT Clock (prevents client clock/timezone tampering)
     const now = new Date();
-    const pktDate = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Karachi',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(now);
-    const pktTime = new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Asia/Karachi',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-    }).format(now);
+    const pktDate = getPktDate(now);
+    const pktTime = getPktTime(now);
 
     const [nh, nm] = pktTime.split(':').map(Number);
     const nowMins = nh * 60 + nm;
@@ -6423,48 +6620,76 @@ app.post('/api/attendance/mark', async (req, res) => {
       const [h, m] = String(t).split(':').map(Number);
       return Number.isNaN(h) || Number.isNaN(m) ? null : h * 60 + m;
     };
-    const shiftStartMins = parseTimeMins(targetEmployee.ShiftStartTime) ?? 9 * 60;
-    const shiftEndMins = parseTimeMins(targetEmployee.ShiftEndTime) ?? 17 * 60;
-    const isOvernightShift = shiftEndMins <= shiftStartMins;
-    const earlyBufferMins = 30;
 
-    // Determine which shift date this timestamp belongs to (handles overnight shifts like 21:00 -> 08:00)
-    const prevDateObj = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-    const prevPktDate = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Karachi',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(prevDateObj);
-
-    let shiftDate = pktDate;
-    let inShiftWindow = false;
-    if (isOvernightShift) {
-      if (nowMins <= shiftEndMins) {
-        shiftDate = prevPktDate;
-        inShiftWindow = true;
-      } else if (nowMins >= shiftStartMins - earlyBufferMins) {
-        shiftDate = pktDate;
-        inShiftWindow = true;
+    // Load salary config early for check-in window & grace time
+    let salaryCfg = {};
+    try {
+      const [cfgRows] = await pool.query("SELECT Data FROM AppSettings WHERE ID = 'SALARY_CONFIG'");
+      if (cfgRows.length > 0 && cfgRows[0].Data) {
+        salaryCfg = typeof cfgRows[0].Data === 'string' ? JSON.parse(cfgRows[0].Data) : cfgRows[0].Data;
       }
-    } else {
-      shiftDate = pktDate;
-      inShiftWindow = nowMins >= Math.max(0, shiftStartMins - earlyBufferMins) && nowMins <= shiftEndMins;
+    } catch (cfgErr) {
+      console.error('Error reading salary config:', cfgErr);
     }
 
-    // Check for an open overnight check-in from yesterday first (e.g. checking out after ShiftEndTime)
+    const earlyBufferMins = Math.max(0, Number(salaryCfg.earlyCheckInMinutes ?? 30));
+    const cutoffMinsRaw = salaryCfg.checkInCutoffMinutes !== undefined && salaryCfg.checkInCutoffMinutes !== null
+      ? Number(salaryCfg.checkInCutoffMinutes)
+      : 60;
+    const checkInCutoffMins = Number.isNaN(cutoffMinsRaw) ? 60 : Math.max(0, cutoffMinsRaw);
+
+    const prevPktDate = addDaysIso(pktDate, -1);
+
+    // Resolve rostered shift for a given date (falls back to Employees.ShiftStartTime/ShiftEndTime)
+    const getShiftForDate = async (dateStr) => {
+      const [rRows] = await pool.query(
+        'SELECT ShiftID, StartTime, EndTime, IsDayOff FROM DutyRoster WHERE EmployeeID = ? AND DutyDate = ?',
+        [EmployeeID, dateStr]
+      );
+      if (rRows.length > 0) {
+        const r = rRows[0];
+        return {
+          isDayOff: Boolean(r.IsDayOff || r.ShiftID === 'off'),
+          startTime: r.StartTime,
+          endTime: r.EndTime,
+        };
+      }
+      return {
+        isDayOff: false,
+        startTime: targetEmployee.ShiftStartTime || '09:00:00',
+        endTime: targetEmployee.ShiftEndTime || '17:00:00',
+      };
+    };
+
+    const todayShift = await getShiftForDate(pktDate);
+    const yestShift = await getShiftForDate(prevPktDate);
+
+    // Check if yesterday had an overnight shift still in progress or open check-in
+    const yestStartMins = parseTimeMins(yestShift.startTime) ?? 9 * 60;
+    const yestEndMins = parseTimeMins(yestShift.endTime) ?? 17 * 60;
+    const yestIsOvernight = !yestShift.isDayOff && yestEndMins <= yestStartMins;
+
+    let shiftDate = pktDate;
+    let activeShift = todayShift;
+    if (yestIsOvernight && nowMins <= yestEndMins) {
+      shiftDate = prevPktDate;
+      activeShift = yestShift;
+    }
+
+    // Check for an open overnight check-in from yesterday (even if past ShiftEndTime for overtime)
     let activeDate = shiftDate;
     let [existingRows] = await pool.query(
       'SELECT Status, CheckIn, CheckOut, CheckInPhoto, CheckOutPhoto FROM Attendance WHERE EmployeeID = ? AND Date = ?',
       [EmployeeID, activeDate]
     );
-    if (isOvernightShift && activeDate === pktDate && (!existingRows[0] || !existingRows[0].CheckIn)) {
+    if (activeDate === pktDate && (!existingRows[0] || !existingRows[0].CheckIn)) {
       const [yestRows] = await pool.query(
         'SELECT Status, CheckIn, CheckOut, CheckInPhoto, CheckOutPhoto FROM Attendance WHERE EmployeeID = ? AND Date = ?',
         [EmployeeID, prevPktDate]
       );
-      if (yestRows[0] && yestRows[0].CheckIn && !yestRows[0].CheckOut) {
+      if (yestRows[0] && yestRows[0].CheckIn && !yestRows[0].CheckOut && yestIsOvernight) {
         activeDate = prevPktDate;
+        activeShift = yestShift;
         existingRows = yestRows;
       }
     }
@@ -6490,33 +6715,45 @@ app.post('/api/attendance/mark', async (req, res) => {
       return res.json({ success: true, action: 'checkout', time: pktTime, status: existing.Status, photoUrl: checkOutPhotoLink });
     }
 
-    if (!inShiftWindow) {
-      return res.status(403).json({ error: 'Check-in is only available during your scheduled shift hours.' });
+    if (activeShift.isDayOff) {
+      return res.status(403).json({ error: 'Today is marked as your Day off on the duty roster.' });
     }
 
-    // Check-in: derive Present / Grace time / Late from employee ShiftStartTime + SalaryConfig.graceMinutes
+    const shiftStartMins = parseTimeMins(activeShift.startTime) ?? 9 * 60;
+    const shiftEndMins = parseTimeMins(activeShift.endTime) ?? 17 * 60;
+    const isOvernightShift = shiftEndMins <= shiftStartMins;
+
+    // Enforce [ShiftStart - earlyBufferMins, ShiftStart + checkInCutoffMins] (or ShiftEnd if cutoff === 0)
+    const adjustedNowForWindow = isOvernightShift && nowMins < shiftStartMins - earlyBufferMins
+      ? nowMins + 24 * 60
+      : nowMins;
+    const windowEndMins = checkInCutoffMins > 0
+      ? shiftStartMins + checkInCutoffMins
+      : (isOvernightShift ? shiftEndMins + 24 * 60 : shiftEndMins);
+    const inShiftWindow = adjustedNowForWindow >= shiftStartMins - earlyBufferMins && adjustedNowForWindow <= windowEndMins;
+
+    if (!inShiftWindow) {
+      return res.status(403).json({
+        error: adjustedNowForWindow < shiftStartMins - earlyBufferMins
+          ? `Check-in opens ${earlyBufferMins} minutes before your scheduled shift.`
+          : 'Check-in window has closed. Please contact an Admin to mark your attendance.',
+      });
+    }
+
+    // Check-in: derive Present / Grace time / Late from effective ShiftStartTime + SalaryConfig.graceMinutes
     let graceMins = 15;
-    try {
-      const [cfgRows] = await pool.query("SELECT Data FROM AppSettings WHERE ID = 'SALARY_CONFIG'");
-      if (cfgRows.length > 0 && cfgRows[0].Data) {
-        const cfg = typeof cfgRows[0].Data === 'string' ? JSON.parse(cfgRows[0].Data) : cfgRows[0].Data;
-        if (cfg.lateRuleEnabled) {
-          graceMins = 0;
-        } else if (cfg.graceMinutes !== undefined && cfg.graceMinutes !== null && !Number.isNaN(Number(cfg.graceMinutes))) {
-          graceMins = Math.max(0, Number(cfg.graceMinutes));
-        }
-      }
-    } catch (cfgErr) {
-      console.error('Error reading salary config graceMinutes:', cfgErr);
+    if (salaryCfg.lateRuleEnabled) {
+      graceMins = 0;
+    } else if (salaryCfg.graceMinutes !== undefined && salaryCfg.graceMinutes !== null && !Number.isNaN(Number(salaryCfg.graceMinutes))) {
+      graceMins = Math.max(0, Number(salaryCfg.graceMinutes));
     }
 
     let computedStatus = 'Present';
     let computedNotes = Notes || null;
-    if (targetEmployee.ShiftStartTime) {
-      const adjustedNowMins = isOvernightShift && nowMins < shiftStartMins - earlyBufferMins ? nowMins + 24 * 60 : nowMins;
-      if (adjustedNowMins > shiftStartMins + graceMins) {
+    if (activeShift.startTime) {
+      if (adjustedNowForWindow > shiftStartMins + graceMins) {
         computedStatus = 'Late';
-      } else if (graceMins > 0 && adjustedNowMins > shiftStartMins) {
+      } else if (graceMins > 0 && adjustedNowForWindow > shiftStartMins) {
         computedStatus = 'Present';
         if (!computedNotes) computedNotes = `Grace time (${graceMins} min)`;
       }
@@ -6530,6 +6767,76 @@ app.post('/api/attendance/mark', async (req, res) => {
       [EmployeeID, activeDate, computedStatus, pktTime, computedNotes, checkInPhotoLink, String(req.user?.id || ''), clientIpStr.slice(0, 100)]
     );
     res.json({ success: true, action: 'checkin', time: pktTime, status: computedStatus, notes: computedNotes, photoUrl: checkInPhotoLink });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/hr/leave-balance', async (req, res) => {
+  try {
+    const { employeeId } = req.query;
+    const { year: curYear, month: curMonth } = getPktYearMonth(new Date());
+    const month = Math.min(12, Math.max(1, Number(req.query.month) || curMonth));
+    const year = Number(req.query.year) || curYear;
+
+    const config = await getSalaryConfig();
+    const paidLeavesLimit = Math.max(0, Number(config.paidLeavesPerMonth ?? 0));
+
+    const ym = `${year}-${String(month).padStart(2, '0')}`;
+    const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    const monthStart = `${ym}-01`;
+    const monthEnd = `${ym}-${String(lastDay).padStart(2, '0')}`;
+
+    const empSql = employeeId
+      ? 'SELECT ID FROM Employees WHERE ID = ?'
+      : "SELECT ID FROM Employees WHERE Status = 'Active'";
+    const [empRows] = await pool.query(empSql, employeeId ? [employeeId] : []);
+
+    const [attLeaves] = await pool.query(
+      employeeId
+        ? "SELECT EmployeeID, Date FROM Attendance WHERE EmployeeID = ? AND Status = 'Leave' AND MONTH(Date) = ? AND YEAR(Date) = ?"
+        : "SELECT EmployeeID, Date FROM Attendance WHERE Status = 'Leave' AND MONTH(Date) = ? AND YEAR(Date) = ?",
+      employeeId ? [employeeId, month, year] : [month, year]
+    );
+
+    const [approvedLeaves] = await pool.query(
+      employeeId
+        ? "SELECT EmployeeID, StartDate, EndDate FROM LeaveRequests WHERE EmployeeID = ? AND Status = 'Approved' AND StartDate <= ? AND EndDate >= ?"
+        : "SELECT EmployeeID, StartDate, EndDate FROM LeaveRequests WHERE Status = 'Approved' AND StartDate <= ? AND EndDate >= ?",
+      employeeId ? [employeeId, monthEnd, monthStart] : [monthEnd, monthStart]
+    );
+
+    const usedDatesByEmp = new Map();
+    const addDate = (empId, iso) => {
+      if (!usedDatesByEmp.has(empId)) usedDatesByEmp.set(empId, new Set());
+      usedDatesByEmp.get(empId).add(iso);
+    };
+
+    for (const r of attLeaves) {
+      const iso = r.Date instanceof Date ? getPktDate(r.Date) : String(r.Date).slice(0, 10);
+      addDate(r.EmployeeID, iso);
+    }
+    for (const lv of approvedLeaves) {
+      const sIso = lv.StartDate instanceof Date ? getPktDate(lv.StartDate) : String(lv.StartDate).slice(0, 10);
+      const eIso = lv.EndDate instanceof Date ? getPktDate(lv.EndDate) : String(lv.EndDate).slice(0, 10);
+      const clampedStart = sIso < monthStart ? monthStart : sIso;
+      const clampedEnd = eIso > monthEnd ? monthEnd : eIso;
+      for (let d = clampedStart; d <= clampedEnd; d = addDaysIso(d, 1)) {
+        addDate(lv.EmployeeID, d);
+      }
+    }
+
+    const buildBalance = (empId) => {
+      const usedLeaves = usedDatesByEmp.has(empId) ? usedDatesByEmp.get(empId).size : 0;
+      const remainingPaidLeaves = Math.max(0, paidLeavesLimit - usedLeaves);
+      const unpaidLeaves = Math.max(0, usedLeaves - paidLeavesLimit);
+      return { employeeId: empId, month, year, paidLeavesLimit, usedLeaves, remainingPaidLeaves, unpaidLeaves };
+    };
+
+    if (employeeId) {
+      return res.json(buildBalance(String(employeeId)));
+    }
+    res.json(empRows.map((e) => buildBalance(e.ID)));
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -6662,17 +6969,18 @@ app.get('/api/advances', async (req, res) => {
     const columns = 'ID, EmployeeID, Date, Amount, Description, Status, ApprovedBy, ApprovalTime';
     const [rows] = await pool.query(`SELECT ${columns} FROM AdvancePayments ${whereClause} ORDER BY Date DESC`, params);
     const converted = rows.map(convertRowDates);
-    if (converted.length > 0) console.log('DEBUG: First Advance Row:', JSON.stringify(converted[0], null, 2));
-    res.json(converted);
+    if (converted.length > 0)
+      res.json(converted);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
 function getNextTwoInstallmentDates(baseDate = new Date()) {
-  const m1 = new Date(baseDate.getFullYear(), baseDate.getMonth() + 1, 1);
-  const m2 = new Date(baseDate.getFullYear(), baseDate.getMonth() + 2, 1);
-  const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
+  const { year, month } = getPktYearMonth(baseDate);
+  const m1 = new Date(Date.UTC(year, month, 1));
+  const m2 = new Date(Date.UTC(year, month + 1, 1));
+  const fmt = (d) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-01`;
   return [fmt(m1), fmt(m2)];
 }
 
@@ -6684,6 +6992,7 @@ app.post('/api/advances', async (req, res) => {
 
     if (finalStatus === 'Approved') {
       const now = new Date();
+      const nowSql = getPktDateTimeSql(now);
       const [date1, date2] = getNextTwoInstallmentDates(now);
       const totalAmt = Math.round(Number(Amount || 0) * 100) / 100;
       const baseDesc = (Description || 'Salary advance').trim();
@@ -6694,11 +7003,11 @@ app.post('/api/advances', async (req, res) => {
 
         await pool.execute(
           'INSERT INTO AdvancePayments (ID, EmployeeID, Date, Amount, Description, Status, ApprovedBy, ApprovalTime) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-          [advanceId, EmployeeID, date1, part1, `${baseDesc} (Installment 1/2)`, 'Approved', ApprovedBy || null, now]
+          [advanceId, EmployeeID, date1, part1, `${baseDesc} (Installment 1/2)`, 'Approved', ApprovedBy || null, nowSql]
         );
         await pool.execute(
           'INSERT INTO AdvancePayments (ID, EmployeeID, Date, Amount, Description, Status, ApprovedBy, ApprovalTime) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-          [`${advanceId}-2`, EmployeeID, date2, part2, `${baseDesc} (Installment 2/2)`, 'Approved', ApprovedBy || null, now]
+          [`${advanceId}-2`, EmployeeID, date2, part2, `${baseDesc} (Installment 2/2)`, 'Approved', ApprovedBy || null, nowSql]
         );
         return res.json({ success: true, id: advanceId, installments: [advanceId, `${advanceId}-2`] });
       }
@@ -6706,12 +7015,12 @@ app.post('/api/advances', async (req, res) => {
       // Single full deduction on the upcoming month payroll
       await pool.execute(
         'INSERT INTO AdvancePayments (ID, EmployeeID, Date, Amount, Description, Status, ApprovedBy, ApprovalTime) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        [advanceId, EmployeeID, date1, totalAmt, baseDesc, 'Approved', ApprovedBy || null, now]
+        [advanceId, EmployeeID, date1, totalAmt, baseDesc, 'Approved', ApprovedBy || null, nowSql]
       );
       return res.json({ success: true, id: advanceId });
     }
 
-    const approvalTime = finalStatus === 'Deducted' ? new Date() : null;
+    const approvalTime = finalStatus === 'Deducted' ? getPktDateTimeSql() : null;
     await pool.execute(
       'INSERT INTO AdvancePayments (ID, EmployeeID, Date, Amount, Description, Status, ApprovedBy, ApprovalTime) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       [advanceId, EmployeeID, advanceDate, Amount, Description || null, finalStatus, ApprovedBy || null, approvalTime]
@@ -6730,6 +7039,7 @@ app.put('/api/advances/:id/status', async (req, res) => {
       return res.status(404).json({ error: 'Advance request not found' });
     }
     const existing = rows[0];
+    const nowSql = getPktDateTimeSql();
 
     if (status === 'Approved' && existing.Status === 'Pending') {
       const now = new Date();
@@ -6743,11 +7053,11 @@ app.put('/api/advances/:id/status', async (req, res) => {
 
         await pool.execute(
           'UPDATE AdvancePayments SET Date = ?, Amount = ?, Description = ?, Status = ?, ApprovedBy = ?, ApprovalTime = ? WHERE ID = ?',
-          [date1, part1, `${baseDesc} (Installment 1/2)`, 'Approved', approvedBy || null, now, req.params.id]
+          [date1, part1, `${baseDesc} (Installment 1/2)`, 'Approved', approvedBy || null, nowSql, req.params.id]
         );
         await pool.execute(
           'INSERT INTO AdvancePayments (ID, EmployeeID, Date, Amount, Description, Status, ApprovedBy, ApprovalTime) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-          [`${req.params.id}-2`, existing.EmployeeID, date2, part2, `${baseDesc} (Installment 2/2)`, 'Approved', approvedBy || null, now]
+          [`${req.params.id}-2`, existing.EmployeeID, date2, part2, `${baseDesc} (Installment 2/2)`, 'Approved', approvedBy || null, nowSql]
         );
         return res.json({ success: true, installments: [req.params.id, `${req.params.id}-2`] });
       }
@@ -6755,14 +7065,14 @@ app.put('/api/advances/:id/status', async (req, res) => {
       // Single full deduction on the upcoming month payroll
       await pool.execute(
         'UPDATE AdvancePayments SET Date = ?, Status = ?, ApprovedBy = ?, ApprovalTime = ? WHERE ID = ?',
-        [date1, 'Approved', approvedBy || null, now, req.params.id]
+        [date1, 'Approved', approvedBy || null, nowSql, req.params.id]
       );
       return res.json({ success: true });
     }
 
     await pool.execute(
-      'UPDATE AdvancePayments SET Status = ?, ApprovedBy = ?, ApprovalTime = NOW() WHERE ID = ?',
-      [status, approvedBy || null, req.params.id]
+      'UPDATE AdvancePayments SET Status = ?, ApprovedBy = ?, ApprovalTime = ? WHERE ID = ?',
+      [status, approvedBy || null, nowSql, req.params.id]
     );
     res.json({ success: true });
   } catch (error) {
@@ -6802,7 +7112,12 @@ app.get('/api/hr/overtime', async (req, res) => {
        ORDER BY o.Date DESC, o.CreatedAt DESC`,
       params
     );
-    res.json(rows.map(convertRowDates));
+    res.json(
+      rows.map((r) => ({
+        ...convertRowDates(r),
+        Date: r.Date instanceof Date ? getPktDate(r.Date) : String(r.Date).slice(0, 10),
+      }))
+    );
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -6820,8 +7135,12 @@ app.post('/api/hr/overtime', async (req, res) => {
       return res.status(404).json({ error: 'Employee not found.' });
     }
     const empOtRate = Number(empRows[0].OvertimeHourlyRate || 0);
-    if (empOtRate <= 0) {
-      return res.status(400).json({ error: 'This staff member does not have an OT hourly rate enabled.' });
+    const reqRate = HourlyRate !== undefined && HourlyRate !== null && Number(HourlyRate) > 0 ? Number(HourlyRate) : 0;
+    const cfg = await getSalaryConfig();
+    const fallbackRate = Number(cfg?.overtimeHourlyRate || 0);
+    const effectiveRate = reqRate || empOtRate || fallbackRate;
+    if (effectiveRate <= 0) {
+      return res.status(400).json({ error: 'Enter an hourly rate or configure an OT hourly rate for this staff member.' });
     }
 
     let computedHours = Number(Hours || 0);
@@ -6839,7 +7158,7 @@ app.post('/api/hr/overtime', async (req, res) => {
     }
 
     const otId = ID || `OT-${Date.now().toString(36).toUpperCase()}`;
-    const rateToSave = HourlyRate !== undefined && HourlyRate !== null && Number(HourlyRate) > 0 ? Number(HourlyRate) : null;
+    const rateToSave = effectiveRate;
     const recordedBy = req.user ? (req.user.name || req.user.username || 'Admin') : 'Admin';
 
     await pool.execute(
@@ -6914,12 +7233,12 @@ async function getSalaryConfig() {
   return configRows.length > 0
     ? (typeof configRows[0].Data === 'string' ? JSON.parse(configRows[0].Data) : configRows[0].Data)
     : {
-        fixedWorkingDays: 30,
-        paidLeavesPerMonth: 2,
-        overtimeHourlyRate: 200,
-        latesForOneDayDeduction: 3,
-        overtimeEnabled: true,
-      };
+      fixedWorkingDays: 30,
+      paidLeavesPerMonth: 2,
+      overtimeHourlyRate: 200,
+      latesForOneDayDeduction: 3,
+      overtimeEnabled: true,
+    };
 }
 
 async function computeAndUpsertEmployeePayroll(emp, month, year, options = {}) {
@@ -6983,50 +7302,91 @@ async function computeAndUpsertEmployeePayroll(emp, month, year, options = {}) {
   };
 
   const graceMins = config.lateRuleEnabled ? 0 : Math.max(0, Number(config.graceMinutes ?? 15));
-  const expectedMins = stdDailyHours * 60;
+  const defaultExpectedMins = stdDailyHours * 60;
   let shiftShortMins = 0;
   let shiftExtraMins = 0;
+
+  // Load any rostered shifts for this employee in this month so worked hours match the rostered shift
+  const [rosterRows] = await pool.query(
+    'SELECT DutyDate, ShiftID, StartTime, EndTime, IsDayOff FROM DutyRoster WHERE EmployeeID = ? AND MONTH(DutyDate) = ? AND YEAR(DutyDate) = ?',
+    [emp.ID, month, year]
+  );
+  const rosterByDate = new Map();
+  for (const rr of rosterRows) {
+    const iso = rr.DutyDate instanceof Date
+      ? `${rr.DutyDate.getFullYear()}-${String(rr.DutyDate.getMonth() + 1).padStart(2, '0')}-${String(rr.DutyDate.getDate()).padStart(2, '0')}`
+      : String(rr.DutyDate).slice(0, 10);
+    rosterByDate.set(iso, rr);
+  }
+
+  // Load explicit OvertimeLogs early so dates with logged OT/double-duty are not double-counted by CheckOut - CheckIn
+  const [otLogRows] = config.overtimeEnabled
+    ? await pool.query(
+        `SELECT Date, Hours, HourlyRate
+         FROM OvertimeLogs
+         WHERE EmployeeID = ? AND MONTH(Date) = ? AND YEAR(Date) = ?`,
+        [emp.ID, month, year]
+      )
+    : [[]];
+  const otLogDateSet = new Set();
+  for (const o of otLogRows) {
+    const iso = o.Date instanceof Date ? getPktDate(o.Date) : String(o.Date).slice(0, 10);
+    if (iso) otLogDateSet.add(iso);
+  }
 
   for (const row of attRows) {
     if (row.Status !== 'Present' && row.Status !== 'Late') continue;
     const inM = toMins(row.CheckIn);
     const outM = toMins(row.CheckOut);
     if (inM !== null && outM !== null) {
+      const rowIso = row.Date instanceof Date
+        ? getPktDate(row.Date)
+        : String(row.Date).slice(0, 10);
+      const rostered = rosterByDate.get(rowIso);
+      let expectedMins = defaultExpectedMins;
+      if (rostered && !rostered.IsDayOff && rostered.StartTime && rostered.EndTime) {
+        const rs = toMins(rostered.StartTime);
+        const re = toMins(rostered.EndTime);
+        if (rs !== null && re !== null) {
+          expectedMins = re - rs;
+          if (expectedMins <= 0) expectedMins += 24 * 60;
+        }
+      }
       let worked = outM - inM;
       if (worked <= 0) worked += 24 * 60;
       if (worked < expectedMins - graceMins) {
         shiftShortMins += expectedMins - worked;
-      } else if (worked > expectedMins + graceMins) {
+      } else if (worked > expectedMins + graceMins && !otLogDateSet.has(rowIso)) {
         shiftExtraMins += worked - expectedMins;
       }
     }
   }
 
-  // Calculate Overtime strictly for OT-eligible employees (OvertimeHourlyRate > 0)
+  // Calculate Overtime:
+  // - Explicit OvertimeLogs (doctor OT or double-shift cover) apply whenever overtimeEnabled is true
+  // - Automatic shift extra hours apply strictly for OT-eligible employees (OvertimeHourlyRate > 0) on dates without OvertimeLogs
   let overtimeHours = 0;
   let overtimeAmount = 0;
   let netShortMins = shiftShortMins;
   const empOtRate = Number(emp.OvertimeHourlyRate || 0);
-  if (config.overtimeEnabled && empOtRate > 0) {
-    const [otLogRows] = await pool.query(
-      `SELECT Hours, HourlyRate
-       FROM OvertimeLogs
-       WHERE EmployeeID = ? AND MONTH(Date) = ? AND YEAR(Date) = ?`,
-      [emp.ID, month, year]
-    );
+  if (config.overtimeEnabled) {
     let logHours = 0;
     let logAmount = 0;
     for (const o of otLogRows) {
       const h = Number(o.Hours || 0);
-      const r = Number(o.HourlyRate || empOtRate);
+      const r = Number(o.HourlyRate || empOtRate || config.overtimeHourlyRate || 0);
       logHours += h;
       logAmount += h * r;
     }
 
-    const netExtraMins = Math.max(0, shiftExtraMins - shiftShortMins);
-    netShortMins = Math.max(0, shiftShortMins - shiftExtraMins);
-    // 1-hour lap rule: only completed full hours of shift overtime count; leftover minutes are excluded
-    const shiftOtHours = Math.floor(netExtraMins / 60);
+    let shiftOtHours = 0;
+    if (empOtRate > 0) {
+      const netExtraMins = Math.max(0, shiftExtraMins - shiftShortMins);
+      netShortMins = Math.max(0, shiftShortMins - shiftExtraMins);
+      // 1-hour lap rule: only completed full hours of shift overtime count; leftover minutes are excluded
+      shiftOtHours = Math.floor(netExtraMins / 60);
+    }
+
     overtimeHours = Math.round((logHours + shiftOtHours) * 100) / 100;
     overtimeAmount = Math.round(logAmount + shiftOtHours * empOtRate);
   }
@@ -7082,22 +7442,70 @@ async function computeAndUpsertEmployeePayroll(emp, month, year, options = {}) {
 
 app.post('/api/payroll/generate', async (req, res) => {
   try {
-    const { month, year, workingDays: workingDaysInput, leaveThreshold: leaveThresholdInput } = req.body;
+    const reqMonth = Number(req.body?.month);
+    const reqYear = Number(req.body?.year);
+    const { workingDays: workingDaysInput, leaveThreshold: leaveThresholdInput } = req.body;
+
+    if (!Number.isInteger(reqMonth) || reqMonth < 1 || reqMonth > 12 || !Number.isInteger(reqYear) || reqYear < 2000) {
+      return res.status(400).json({ error: 'Valid month and year are required.' });
+    }
+
+    // Only the last completed PKT calendar month can be generated (e.g. running in Jan calculates Dec 1–31)
+    const { year: curY, month: curM } = getPktYearMonth(new Date());
+    const allowedYear = curM === 1 ? curY - 1 : curY;
+    const allowedMonth = curM === 1 ? 12 : curM - 1;
+    const allowedLabel = new Intl.DateTimeFormat('en-US', {
+      timeZone: PKT_TIMEZONE,
+      month: 'long',
+      year: 'numeric',
+    }).format(new Date(Date.UTC(allowedYear, allowedMonth - 1, 1, 12)));
+
+    if (reqYear !== allowedYear || reqMonth !== allowedMonth) {
+      const reqYm = reqYear * 100 + reqMonth;
+      const allowedYm = allowedYear * 100 + allowedMonth;
+      return res.status(400).json({
+        error:
+          reqYm > allowedYm
+            ? `Cannot run payroll for an incomplete or future month. Only ${allowedLabel} payroll can be generated right now.`
+            : `Past month payroll is closed. Only ${allowedLabel} payroll can be generated or recalculated.`,
+      });
+    }
+
+    const month = allowedMonth;
+    const year = allowedYear;
     const config = await getSalaryConfig();
+
+    // Ensure any missed shifts across the entire completed month (1st to last day, e.g. 31st) are marked Absent
+    const ym = `${year}-${String(month).padStart(2, '0')}`;
+    const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    await autoMarkMissedShiftsAsAbsent({
+      startDate: `${ym}-01`,
+      endDate: `${ym}-${String(lastDay).padStart(2, '0')}`,
+    });
+
+    // Skip employees already marked Paid for this month so paid slips remain locked
+    const [paidRows] = await pool.query(
+      "SELECT EmployeeID FROM Payroll WHERE Month = ? AND Year = ? AND PaymentStatus = 'Paid'",
+      [month, year]
+    );
+    const paidEmpIds = new Set(paidRows.map((r) => String(r.EmployeeID)));
 
     // 2. Get all active employees
     const [employees] = await pool.query("SELECT * FROM Employees WHERE Status = 'Active'");
 
-    // 3. Generate payroll for each employee
+    // 3. Generate payroll for each unpaid active employee
+    let count = 0;
     for (const emp of employees) {
+      if (paidEmpIds.has(String(emp.ID))) continue;
       await computeAndUpsertEmployeePayroll(emp, month, year, {
         config,
         workingDaysInput,
         leaveThresholdInput,
       });
+      count += 1;
     }
 
-    res.json({ success: true, count: employees.length });
+    res.json({ success: true, count });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -7110,6 +7518,13 @@ app.get('/api/attendance/monthly-summary', async (req, res) => {
     if (!month || !year) {
       return res.status(400).json({ error: 'month and year are required' });
     }
+
+    const ym = `${year}-${String(month).padStart(2, '0')}`;
+    const lastDay = new Date(Date.UTC(Number(year), Number(month), 0)).getUTCDate();
+    await autoMarkMissedShiftsAsAbsent({
+      startDate: `${ym}-01`,
+      endDate: `${ym}-${String(lastDay).padStart(2, '0')}`,
+    });
 
     // Aggregate attendance status counts per employee
     const [rows] = await pool.query(
@@ -7183,11 +7598,438 @@ app.get('/api/attendance/monthly-summary', async (req, res) => {
   }
 });
 
+// --- Duty Roster ---
+const ROSTER_SHIFTS = {
+  morning: { start: '08:00:00', end: '16:00:00', off: 0 },
+  general: { start: '09:00:00', end: '17:00:00', off: 0 },
+  midday: { start: '10:00:00', end: '18:00:00', off: 0 },
+  opd: { start: '10:00:00', end: '15:00:00', off: 0 },
+  evening: { start: '14:00:00', end: '22:00:00', off: 0 },
+  night: { start: '20:00:00', end: '08:00:00', off: 0 },
+  off: { start: null, end: null, off: 1 },
+};
+
+app.get('/api/hr/roster', async (req, res) => {
+  try {
+    const { from, to, employeeId } = req.query;
+    let where = 'WHERE 1=1';
+    const params = [];
+    if (from && to) {
+      where += ' AND DutyDate >= ? AND DutyDate <= ?';
+      params.push(String(from).slice(0, 10), String(to).slice(0, 10));
+    }
+    if (employeeId) {
+      where += ' AND EmployeeID = ?';
+      params.push(String(employeeId));
+    }
+    const [rows] = await pool.query(
+      `SELECT ID, EmployeeID, DutyDate, ShiftID, StartTime, EndTime, IsDayOff FROM DutyRoster ${where} ORDER BY DutyDate ASC`,
+      params
+    );
+    const out = rows.map((r) => {
+      const d = convertRowDates(r);
+      return {
+        staffId: d.EmployeeID,
+        date: r.DutyDate instanceof Date ? getPktDate(r.DutyDate) : String(d.DutyDate).slice(0, 10),
+        shift: d.ShiftID,
+        startTime: d.StartTime,
+        endTime: d.EndTime,
+        isDayOff: Boolean(d.IsDayOff),
+      };
+    });
+    res.json(out);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.put('/api/hr/roster', async (req, res) => {
+  try {
+    const roleLower = String(req.user?.role || '').trim().toLowerCase();
+    if (!['admin', 'superadmin', 'owner'].includes(roleLower)) {
+      return res.status(403).json({ error: 'Only admins can update the duty roster.' });
+    }
+    const { staffId, dates, shift, startTime, endTime } = req.body;
+    if (!staffId || !Array.isArray(dates) || dates.length === 0) {
+      return res.status(400).json({ error: 'staffId and dates[] are required.' });
+    }
+    const pktToday = getPktDate(new Date());
+    const validDates = dates.map((d) => String(d).slice(0, 10)).filter((d) => d >= pktToday);
+    if (validDates.length === 0) {
+      return res.status(400).json({ error: 'Duty roster cannot be modified for past dates.' });
+    }
+    const toSqlTime = (t) => {
+      if (!t) return null;
+      const s = String(t).trim().slice(0, 5);
+      return /^\d{2}:\d{2}$/.test(s) ? `${s}:00` : null;
+    };
+    const [empRows] = await pool.query('SELECT ShiftStartTime, ShiftEndTime FROM Employees WHERE ID = ?', [staffId]);
+    const empDefault = empRows[0] || {};
+    const updatedBy = String(req.user?.username || req.user?.id || 'Admin');
+    let updatedCount = 0;
+    let skippedCount = 0;
+
+    for (const dateStr of validDates) {
+      if (!shift) {
+        await pool.execute('DELETE FROM DutyRoster WHERE EmployeeID = ? AND DutyDate = ?', [staffId, dateStr]);
+        updatedCount += 1;
+        continue;
+      }
+
+      let nextStart = null;
+      let nextEnd = null;
+      let nextOff = 0;
+      if (shift === 'custom') {
+        nextStart = toSqlTime(startTime);
+        nextEnd = toSqlTime(endTime);
+        if (!nextStart || !nextEnd) {
+          return res.status(400).json({ error: 'Start time and end time are required for a custom shift.' });
+        }
+      } else {
+        const preset = ROSTER_SHIFTS[shift];
+        if (!preset) continue;
+        nextStart = preset.start;
+        nextEnd = preset.end;
+        nextOff = preset.off;
+      }
+
+      // Check existing effective shift for this date (DutyRoster override or Employee default)
+      const [curRows] = await pool.query(
+        'SELECT ShiftID, StartTime, EndTime, IsDayOff FROM DutyRoster WHERE EmployeeID = ? AND DutyDate = ?',
+        [staffId, dateStr]
+      );
+      const curStart = curRows.length > 0
+        ? (curRows[0].StartTime ? String(curRows[0].StartTime).slice(0, 5) : null)
+        : (empDefault.ShiftStartTime ? String(empDefault.ShiftStartTime).slice(0, 5) : null);
+      const curEnd = curRows.length > 0
+        ? (curRows[0].EndTime ? String(curRows[0].EndTime).slice(0, 5) : null)
+        : (empDefault.ShiftEndTime ? String(empDefault.ShiftEndTime).slice(0, 5) : null);
+      const curOff = curRows.length > 0 ? Boolean(curRows[0].IsDayOff || curRows[0].ShiftID === 'off') : false;
+
+      const sameOff = Boolean(nextOff) && curOff;
+      const sameWorking =
+        !nextOff &&
+        !curOff &&
+        curStart === (nextStart ? nextStart.slice(0, 5) : null) &&
+        curEnd === (nextEnd ? nextEnd.slice(0, 5) : null);
+
+      if (sameOff || sameWorking) {
+        skippedCount += 1;
+        continue;
+      }
+
+      const id = `RST-${staffId}-${dateStr}`;
+      await pool.execute(
+        `INSERT INTO DutyRoster (ID, EmployeeID, DutyDate, ShiftID, StartTime, EndTime, IsDayOff, UpdatedBy)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE ShiftID = VALUES(ShiftID), StartTime = VALUES(StartTime), EndTime = VALUES(EndTime), IsDayOff = VALUES(IsDayOff), UpdatedBy = VALUES(UpdatedBy)`,
+        [id, staffId, dateStr, shift, nextStart, nextEnd, nextOff, updatedBy]
+      );
+      updatedCount += 1;
+    }
+    res.json({ success: true, count: updatedCount, skipped: skippedCount });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/hr/roster/copy-week', async (req, res) => {
+  try {
+    const roleLower = String(req.user?.role || '').trim().toLowerCase();
+    if (!['admin', 'superadmin', 'owner'].includes(roleLower)) {
+      return res.status(403).json({ error: 'Only admins can copy the duty roster.' });
+    }
+    const { from, to } = req.body;
+    if (!from || !to) {
+      return res.status(400).json({ error: 'from and to Monday dates are required.' });
+    }
+    const fromEnd = addDaysIso(from, 6);
+    const toEnd = addDaysIso(to, 6);
+    const updatedBy = String(req.user?.username || req.user?.id || 'Admin');
+
+    await pool.execute('DELETE FROM DutyRoster WHERE DutyDate >= ? AND DutyDate <= ?', [to, toEnd]);
+    const [srcRows] = await pool.query(
+      'SELECT EmployeeID, DutyDate, ShiftID, StartTime, EndTime, IsDayOff FROM DutyRoster WHERE DutyDate >= ? AND DutyDate <= ?',
+      [from, fromEnd]
+    );
+    const fromMs = Date.parse(`${String(from).slice(0, 10)}T00:00:00Z`);
+    let copied = 0;
+    for (const r of srcRows) {
+      const srcIso = r.DutyDate instanceof Date
+        ? getPktDate(r.DutyDate)
+        : String(r.DutyDate).slice(0, 10);
+      const offsetDays = Math.round((Date.parse(`${srcIso}T00:00:00Z`) - fromMs) / 86400000);
+      const targetIso = addDaysIso(to, offsetDays);
+      const id = `RST-${r.EmployeeID}-${targetIso}`;
+      await pool.execute(
+        `INSERT INTO DutyRoster (ID, EmployeeID, DutyDate, ShiftID, StartTime, EndTime, IsDayOff, UpdatedBy)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [id, r.EmployeeID, targetIso, r.ShiftID, r.StartTime, r.EndTime, r.IsDayOff, updatedBy]
+      );
+      copied += 1;
+    }
+    res.json({ success: true, copied });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+async function resolveEffectiveShiftForRoster(empId, dateStr) {
+  const [empRows] = await pool.query(
+    'SELECT ID, Name, ShiftStartTime, ShiftEndTime, OvertimeHourlyRate FROM Employees WHERE ID = ?',
+    [empId]
+  );
+  if (empRows.length === 0) return null;
+  const emp = empRows[0];
+  const [rRows] = await pool.query(
+    'SELECT ShiftID, StartTime, EndTime, IsDayOff FROM DutyRoster WHERE EmployeeID = ? AND DutyDate = ?',
+    [empId, dateStr]
+  );
+  if (rRows.length > 0) {
+    const r = rRows[0];
+    return {
+      emp,
+      shiftId: r.ShiftID,
+      startTime: r.StartTime,
+      endTime: r.EndTime,
+      isDayOff: Boolean(r.IsDayOff || r.ShiftID === 'off'),
+    };
+  }
+  return {
+    emp,
+    shiftId: 'custom',
+    startTime: emp.ShiftStartTime || '09:00:00',
+    endTime: emp.ShiftEndTime || '17:00:00',
+    isDayOff: false,
+  };
+}
+
+function shiftsHaveSameTime(a, b) {
+  if (!a || !b) return false;
+  if (a.isDayOff && b.isDayOff) return true;
+  if (a.isDayOff || b.isDayOff) return false;
+  const norm = (t) => (t ? String(t).slice(0, 5) : '');
+  return norm(a.startTime) === norm(b.startTime) && norm(a.endTime) === norm(b.endTime);
+}
+
+async function executeShiftSwapOrCover({ requesterId, targetId, swapDate, swapType, actorName, reason }) {
+  const reqShift = await resolveEffectiveShiftForRoster(requesterId, swapDate);
+  const tgtShift = await resolveEffectiveShiftForRoster(targetId, swapDate);
+  if (!reqShift || !tgtShift) {
+    throw new Error('Employee record not found for shift swap.');
+  }
+
+  if (swapType !== 'cover' && shiftsHaveSameTime(reqShift, tgtShift)) {
+    const err = new Error('Cannot swap shifts: both employees already have the same shift timing on this date.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  if (swapType === 'cover') {
+    if (reqShift.isDayOff || !reqShift.startTime || !reqShift.endTime) {
+      const err = new Error(`${reqShift.emp.Name} is already marked Day off on ${swapDate}, so there is no shift to cover.`);
+      err.statusCode = 400;
+      throw err;
+    }
+    if (tgtShift.isDayOff) {
+      const err = new Error(`${tgtShift.emp.Name} is marked Day off on ${swapDate} and cannot take double duty. Use Swap shift instead.`);
+      err.statusCode = 400;
+      throw err;
+    }
+    // 1. Mark requester as Day off
+    await pool.execute(
+      `INSERT INTO DutyRoster (ID, EmployeeID, DutyDate, ShiftID, StartTime, EndTime, IsDayOff, UpdatedBy)
+       VALUES (?, ?, ?, 'off', NULL, NULL, 1, ?)
+       ON DUPLICATE KEY UPDATE ShiftID = 'off', StartTime = NULL, EndTime = NULL, IsDayOff = 1, UpdatedBy = VALUES(UpdatedBy)`,
+      [`RST-${requesterId}-${swapDate}`, requesterId, swapDate, actorName]
+    );
+    // 2. Log double-duty OvertimeHours for target employee
+    const toMins = (t) => {
+      const [h, m] = String(t).split(':').map(Number);
+      return (h || 0) * 60 + (m || 0);
+    };
+    let diffMins = toMins(reqShift.endTime) - toMins(reqShift.startTime);
+    if (diffMins <= 0) diffMins += 24 * 60;
+    const hours = Math.round((diffMins / 60) * 100) / 100;
+    const cfg = await getSalaryConfig();
+    const rate = Number(tgtShift.emp.OvertimeHourlyRate || cfg.overtimeHourlyRate || 0);
+    const otId = `OT-${Date.now().toString(36).toUpperCase()}`;
+    const note = reason || `Double duty cover for ${reqShift.emp.Name} (${String(reqShift.startTime).slice(0, 5)}–${String(reqShift.endTime).slice(0, 5)})`;
+    await pool.execute(
+      'INSERT INTO OvertimeLogs (ID, EmployeeID, Date, StartTime, EndTime, Hours, HourlyRate, DoctorOrCase, Notes, RecordedBy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [otId, targetId, swapDate, reqShift.startTime, reqShift.endTime, hours, rate, `Double duty cover (${reqShift.emp.Name})`, note, actorName]
+    );
+    return { mode: 'cover', hours };
+  }
+
+  // Swap shifts between requester and target
+  await pool.execute(
+    `INSERT INTO DutyRoster (ID, EmployeeID, DutyDate, ShiftID, StartTime, EndTime, IsDayOff, UpdatedBy)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE ShiftID = VALUES(ShiftID), StartTime = VALUES(StartTime), EndTime = VALUES(EndTime), IsDayOff = VALUES(IsDayOff), UpdatedBy = VALUES(UpdatedBy)`,
+    [`RST-${requesterId}-${swapDate}`, requesterId, swapDate, tgtShift.shiftId, tgtShift.startTime, tgtShift.endTime, tgtShift.isDayOff ? 1 : 0, actorName]
+  );
+  await pool.execute(
+    `INSERT INTO DutyRoster (ID, EmployeeID, DutyDate, ShiftID, StartTime, EndTime, IsDayOff, UpdatedBy)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE ShiftID = VALUES(ShiftID), StartTime = VALUES(StartTime), EndTime = VALUES(EndTime), IsDayOff = VALUES(IsDayOff), UpdatedBy = VALUES(UpdatedBy)`,
+    [`RST-${targetId}-${swapDate}`, targetId, swapDate, reqShift.shiftId, reqShift.startTime, reqShift.endTime, reqShift.isDayOff ? 1 : 0, actorName]
+  );
+  return { mode: 'swap' };
+}
+
+app.post('/api/hr/roster/day-off-action', async (req, res) => {
+  try {
+    const roleLower = String(req.user?.role || '').trim().toLowerCase();
+    if (!['admin', 'superadmin', 'owner'].includes(roleLower)) {
+      return res.status(403).json({ error: 'Only admins can update the duty roster.' });
+    }
+    const { staffId, date, mode, targetStaffId, notes } = req.body;
+    const dateStr = String(date || '').slice(0, 10);
+    const pktToday = getPktDate(new Date());
+    if (!staffId || !dateStr || dateStr < pktToday) {
+      return res.status(400).json({ error: 'A valid current or future date and staffId are required.' });
+    }
+    const actor = String(req.user?.username || req.user?.id || 'Admin');
+
+    if (mode === 'off') {
+      await pool.execute(
+        `INSERT INTO DutyRoster (ID, EmployeeID, DutyDate, ShiftID, StartTime, EndTime, IsDayOff, UpdatedBy)
+         VALUES (?, ?, ?, 'off', NULL, NULL, 1, ?)
+         ON DUPLICATE KEY UPDATE ShiftID = 'off', StartTime = NULL, EndTime = NULL, IsDayOff = 1, UpdatedBy = VALUES(UpdatedBy)`,
+        [`RST-${staffId}-${dateStr}`, staffId, dateStr, actor]
+      );
+      await pool.execute(
+        "DELETE FROM OvertimeLogs WHERE EmployeeID = ? AND Date = ? AND (DoctorOrCase LIKE 'Double duty%' OR Notes LIKE 'Double duty%')",
+        [staffId, dateStr]
+      );
+      return res.json({ success: true, mode: 'off' });
+    }
+
+    if (!targetStaffId || targetStaffId === staffId) {
+      return res.status(400).json({ error: 'Please select another staff member.' });
+    }
+    const result = await executeShiftSwapOrCover({
+      requesterId: staffId,
+      targetId: targetStaffId,
+      swapDate: dateStr,
+      swapType: mode === 'cover' ? 'cover' : 'swap',
+      actorName: actor,
+      reason: notes,
+    });
+    res.json({ success: true, ...result });
+  } catch (error) {
+    res.status(error.statusCode || 500).json({ error: error.message });
+  }
+});
+
+// --- Shift Swap Requests ---
+app.get('/api/hr/shift-swaps', async (req, res) => {
+  try {
+    const { employeeId, status } = req.query;
+    let where = 'WHERE 1=1';
+    const params = [];
+    if (employeeId) {
+      where += ' AND (RequesterID = ? OR TargetEmployeeID = ?)';
+      params.push(employeeId, employeeId);
+    }
+    if (status) {
+      where += ' AND Status = ?';
+      params.push(status);
+    }
+    const [rows] = await pool.query(
+      `SELECT ID, RequesterID, TargetEmployeeID, SwapDate, SwapType, Reason, Status, ApprovedBy, CreatedAt
+       FROM ShiftSwapRequests ${where} ORDER BY CreatedAt DESC`,
+      params
+    );
+    res.json(
+      rows.map((r) => ({
+        ...convertRowDates(r),
+        SwapDate: r.SwapDate instanceof Date ? getPktDate(r.SwapDate) : String(r.SwapDate).slice(0, 10),
+      }))
+    );
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/hr/shift-swaps', async (req, res) => {
+  try {
+    const { ID, RequesterID, TargetEmployeeID, SwapDate, SwapType, Reason } = req.body;
+    const dateStr = String(SwapDate || '').slice(0, 10);
+    const pktToday = getPktDate(new Date());
+    if (!RequesterID || !TargetEmployeeID || !dateStr) {
+      return res.status(400).json({ error: 'Requester, target employee, and date are required.' });
+    }
+    if (RequesterID === TargetEmployeeID) {
+      return res.status(400).json({ error: 'Cannot swap a shift with yourself.' });
+    }
+    if (dateStr < pktToday) {
+      return res.status(400).json({ error: 'Shift swap date cannot be in the past.' });
+    }
+    const type = SwapType === 'cover' ? 'cover' : 'swap';
+    if (type === 'swap') {
+      const reqShift = await resolveEffectiveShiftForRoster(RequesterID, dateStr);
+      const tgtShift = await resolveEffectiveShiftForRoster(TargetEmployeeID, dateStr);
+      if (shiftsHaveSameTime(reqShift, tgtShift)) {
+        return res.status(400).json({
+          error: 'Cannot swap shifts: both employees already have the same shift timing on this date.',
+        });
+      }
+    }
+    const id = ID || `SWP-${Date.now().toString(36).toUpperCase()}`;
+    await pool.execute(
+      `INSERT INTO ShiftSwapRequests (ID, RequesterID, TargetEmployeeID, SwapDate, SwapType, Reason, Status)
+       VALUES (?, ?, ?, ?, ?, ?, 'Pending')`,
+      [id, RequesterID, TargetEmployeeID, dateStr, type, Reason || null]
+    );
+    res.json({ success: true, id });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.put('/api/hr/shift-swaps/:id/status', async (req, res) => {
+  try {
+    const roleLower = String(req.user?.role || '').trim().toLowerCase();
+    if (!['admin', 'superadmin', 'owner'].includes(roleLower)) {
+      return res.status(403).json({ error: 'Only admins can approve or reject shift swaps.' });
+    }
+    const { status, approvedBy } = req.body;
+    const [rows] = await pool.query('SELECT * FROM ShiftSwapRequests WHERE ID = ?', [req.params.id]);
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'Shift swap request not found.' });
+    }
+    const swap = rows[0];
+    const actor = approvedBy || String(req.user?.username || req.user?.id || 'Admin');
+
+    if (status === 'Approved' && swap.Status === 'Pending') {
+      const swapDate = swap.SwapDate instanceof Date ? getPktDate(swap.SwapDate) : String(swap.SwapDate).slice(0, 10);
+      await executeShiftSwapOrCover({
+        requesterId: swap.RequesterID,
+        targetId: swap.TargetEmployeeID,
+        swapDate,
+        swapType: swap.SwapType,
+        actorName: actor,
+        reason: swap.Reason,
+      });
+    }
+
+    await pool.execute(
+      'UPDATE ShiftSwapRequests SET Status = ?, ApprovedBy = ? WHERE ID = ?',
+      [status, actor, req.params.id]
+    );
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 app.put('/api/payroll/:id/pay', async (req, res) => {
   try {
     await pool.execute(
-      "UPDATE Payroll SET PaymentStatus = 'Paid', PaymentDate = CURRENT_TIMESTAMP WHERE ID = ?",
-      [req.params.id]
+      "UPDATE Payroll SET PaymentStatus = 'Paid', PaymentDate = ? WHERE ID = ?",
+      [getPktDateTimeSql(), req.params.id]
     );
     res.json({ success: true });
   } catch (error) {
@@ -7655,7 +8497,6 @@ app.post('/api/smsapi', async (req, res) => {
       const keyParam = (smsConfig.key || '').trim();
       const maskParam = (smsConfig.mask || 'INFO SHARE').trim();
 
-      console.log(`[SMS] Sending GET request to Branded SMS Pakistan. Email: "${emailParam}", Mask: "${maskParam}", To: "${toPhone}"`);
 
       response = await axios.get(targetUrl, {
         params: {
@@ -8814,11 +9655,18 @@ try {
     console.log(`🏥 Hospital Management Backend: ${isNumericPort ? `http://0.0.0.0:${PORT}` : PORT}`);
     console.log(`💬 Real-time Chat: Enabled (Socket.io)`);
     console.log('-------------------------------------------');
-    // Initial scan for past overdue payments and upcoming appointments on startup
+    // Initial scan for past overdue payments, upcoming appointments, and missed shifts on startup
     setTimeout(() => {
       scanOverduePendingPayments();
       scanUpcomingAppointmentReminders();
+      const pktToday = getPktDate(new Date());
+      autoMarkMissedShiftsAsAbsent({ startDate: addDaysIso(pktToday, -1), endDate: pktToday });
     }, 5000);
+    // Periodic scanner every 15 minutes to auto-mark missed shifts as Absent after shift end
+    setInterval(() => {
+      const pktToday = getPktDate(new Date());
+      autoMarkMissedShiftsAsAbsent({ startDate: addDaysIso(pktToday, -1), endDate: pktToday });
+    }, 15 * 60 * 1000);
     // Periodic scanner every 6 hours for overdue payments
     setInterval(() => {
       scanOverduePendingPayments();
