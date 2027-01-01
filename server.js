@@ -6682,30 +6682,37 @@ app.post('/api/attendance/mark', async (req, res) => {
     const yestEndMins = parseTimeMins(yestShift.endTime) ?? 17 * 60;
     const yestIsOvernight = !yestShift.isDayOff && yestEndMins <= yestStartMins;
 
-    let shiftDate = pktDate;
+    const [yestRows] = await pool.query(
+      'SELECT Status, CheckIn, CheckOut, CheckInPhoto, CheckOutPhoto FROM Attendance WHERE EmployeeID = ? AND Date = ?',
+      [EmployeeID, prevPktDate]
+    );
+    const yestRec = yestRows[0];
+    const yestOpen = Boolean(yestRec && yestRec.CheckIn && !yestRec.CheckOut);
+    const yestClosed = Boolean(
+      yestRec && (yestRec.Status === 'Leave' || yestRec.Status === 'Absent' || (yestRec.CheckIn && yestRec.CheckOut))
+    );
+
+    const todayStartMins = parseTimeMins(todayShift.startTime) ?? 9 * 60;
+    const todayEndMins = parseTimeMins(todayShift.endTime) ?? 17 * 60;
+    const todayIsOvernight = !todayShift.isDayOff && todayEndMins <= todayStartMins;
+    const todayWindowEnd = checkInCutoffMins > 0
+      ? todayStartMins + checkInCutoffMins
+      : (todayIsOvernight ? todayEndMins + 24 * 60 : todayEndMins);
+    const inTodayWindow = !todayShift.isDayOff && nowMins >= todayStartMins - earlyBufferMins && nowMins <= todayWindowEnd;
+
+    let activeDate = pktDate;
     let activeShift = todayShift;
-    if (yestIsOvernight && nowMins <= yestEndMins) {
-      shiftDate = prevPktDate;
+    if (yestIsOvernight && (yestOpen || (nowMins <= yestEndMins && !yestClosed && !inTodayWindow))) {
+      activeDate = prevPktDate;
       activeShift = yestShift;
     }
 
-    // Check for an open overnight check-in from yesterday (even if past ShiftEndTime for overtime)
-    let activeDate = shiftDate;
-    let [existingRows] = await pool.query(
-      'SELECT Status, CheckIn, CheckOut, CheckInPhoto, CheckOutPhoto FROM Attendance WHERE EmployeeID = ? AND Date = ?',
-      [EmployeeID, activeDate]
-    );
-    if (activeDate === pktDate && (!existingRows[0] || !existingRows[0].CheckIn)) {
-      const [yestRows] = await pool.query(
-        'SELECT Status, CheckIn, CheckOut, CheckInPhoto, CheckOutPhoto FROM Attendance WHERE EmployeeID = ? AND Date = ?',
-        [EmployeeID, prevPktDate]
-      );
-      if (yestRows[0] && yestRows[0].CheckIn && !yestRows[0].CheckOut && yestIsOvernight) {
-        activeDate = prevPktDate;
-        activeShift = yestShift;
-        existingRows = yestRows;
-      }
-    }
+    const existingRows = activeDate === prevPktDate
+      ? yestRows
+      : (await pool.query(
+          'SELECT Status, CheckIn, CheckOut, CheckInPhoto, CheckOutPhoto FROM Attendance WHERE EmployeeID = ? AND Date = ?',
+          [EmployeeID, activeDate]
+        ))[0];
     const existing = existingRows[0];
 
     if (existing && (existing.Status === 'Absent' || existing.Status === 'Leave')) {
@@ -7212,7 +7219,7 @@ app.get('/api/payroll', async (req, res) => {
 });
 
 // Salary Config endpoints
-app.get('/api/hr/salary-config', cacheMiddleware, async (req, res) => {
+app.get('/api/hr/salary-config', async (req, res) => {
   try {
     const [rows] = await pool.execute("SELECT ID, Category, Data FROM AppSettings WHERE ID = 'SALARY_CONFIG'");
     if (rows.length > 0) {
@@ -7234,6 +7241,9 @@ app.put('/api/hr/salary-config', async (req, res) => {
        ON DUPLICATE KEY UPDATE Data = VALUES(Data)`,
       ['SALARY_CONFIG', 'Global', JSON.stringify(data)]
     );
+    apiCache.keys().forEach((k) => {
+      if (k.startsWith('/api/hr/salary-config')) apiCache.del(k);
+    });
     res.json({ success: true });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -7309,10 +7319,10 @@ async function computeAndUpsertEmployeePayroll(emp, month, year, options = {}) {
   const unpaidLeaveDays = Math.max(0, leaveDays - paidLeaveDays);
   const totalPayableDays = presentOnlyDays + (lateDays - latePenaltyDays) + paidLeaveDays;
 
-  // When absent deduction is enabled, deduct all non-payable days (workingDays - totalPayableDays)
+  // When absent deduction is enabled, deduct all non-payable days AND never let a 31st calendar day absorb unpaid leaves/late penalties
   // When absent deduction is disabled, still deduct excess unpaid leaves + late penalty days
   const totalDeductibleDays = absentDeductionEnabled
-    ? Math.max(0, workingDays - totalPayableDays)
+    ? Math.max(unpaidLeaveDays + latePenaltyDays, workingDays - totalPayableDays)
     : unpaidLeaveDays + latePenaltyDays;
 
   // Calculate daily and hourly rate using configured fixedWorkingDays
